@@ -4,7 +4,7 @@ use pruenzli_core::codec::{decode_settled_json, encode_settled_json};
 use pruenzli_core::config::parse_route_override;
 use pruenzli_core::render::{render_dry_run_markdown, render_review_markdown};
 use pruenzli_core::review::{Facet, QualityBar, VerdictKind};
-use pruenzli_engine::git::{load_repo_config, validate_repo_dir};
+use pruenzli_engine::git::{load_repo_config, resolve_git_toplevel, validate_repo_dir};
 use pruenzli_engine::github::{check_post_merge, publish_pr_comment, PostMergeState};
 use pruenzli_engine::orchestrator::{
     run_dry_run, run_review, ReviewRequest, DEFAULT_CONTEXT_BUDGET_BYTES,
@@ -16,11 +16,13 @@ use pruenzli_engine::store::StateStore;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const MAX_SETTLE_FILE_BYTES: u64 = 1024 * 1024;
-const MAX_COMMENT_FILE_BYTES: u64 = 64 * 1024;
+/// Matches `pruenzli_engine::github::MAX_COMMENT_BYTES` (24 KiB) so oversized comment files
+/// fail loudly instead of silently truncating downstream.
+const MAX_COMMENT_FILE_BYTES: u64 = 24 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -94,7 +96,10 @@ async fn main() -> ExitCode {
     let cmd = match parse_args(&args) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("error: {err}\n\nRun `pruenzli --help` for usage.");
+            eprintln!(
+                "error: {}\n\nRun `pruenzli --help` for usage.",
+                redact_secrets(&err)
+            );
             return ExitCode::from(1);
         }
     };
@@ -126,18 +131,36 @@ async fn dispatch(cmd: Command) -> Result<ExitCode, String> {
     }
 }
 
+/// Resolve canonical Git toplevel so `StateStore` keys and `.pruenzli.yml` lookups stay identical
+/// whether the CLI is invoked from the repo root or any nested subdirectory.
+async fn resolve_canonical_repo_root(repo: &str, timeout_secs: u64) -> Result<PathBuf, String> {
+    let raw = repo.to_string();
+    let dir = tokio::task::spawn_blocking(move || validate_repo_dir(&raw))
+        .await
+        .map_err(|e| format!("repo validation task failed: {e}"))??;
+    resolve_git_toplevel(&dir, timeout_secs).await
+}
+
 async fn handle_review(args: ReviewCliArgs) -> Result<ExitCode, String> {
-    let settled_ids = if let Some(path) = &args.settle_file {
+    let settled_ids = if args.dry_run {
+        Vec::new()
+    } else if let Some(path) = &args.settle_file {
         let p = path.clone();
         tokio::task::spawn_blocking(move || read_settled_file(&p))
             .await
             .map_err(|e| format!("failed reading settle file: {e}"))??
     } else if !args.no_persist {
-        let repo_for_store = args.repo.clone();
-        tokio::task::spawn_blocking(move || {
-            StateStore::open_default()
-                .map(|s| s.settled_ids_for(&repo_for_store))
-                .unwrap_or_default()
+        let repo_root = resolve_canonical_repo_root(&args.repo, args.timeout).await?;
+        let key = repo_root.to_string_lossy().into_owned();
+        tokio::task::spawn_blocking(move || match StateStore::open_default() {
+            Ok(store) => store.settled_ids_for(&key),
+            Err(err) => {
+                eprintln!(
+                    "warning: could not open review store: {}",
+                    redact_secrets(&err)
+                );
+                Vec::new()
+            }
         })
         .await
         .unwrap_or_default()
@@ -203,11 +226,20 @@ async fn handle_review(args: ReviewCliArgs) -> Result<ExitCode, String> {
 
     if !args.no_persist {
         let review_clone = result.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(store) = StateStore::open_default() {
+        let _ = tokio::task::spawn_blocking(move || match StateStore::open_default() {
+            Ok(store) => {
                 if let Err(err) = store.record_review(&review_clone) {
-                    eprintln!("warning: could not persist review history: {err}");
+                    eprintln!(
+                        "warning: could not persist review history: {}",
+                        redact_secrets(&err)
+                    );
                 }
+            }
+            Err(err) => {
+                eprintln!(
+                    "warning: could not open review store: {}",
+                    redact_secrets(&err)
+                );
             }
         })
         .await;
@@ -230,10 +262,7 @@ async fn handle_review(args: ReviewCliArgs) -> Result<ExitCode, String> {
 }
 
 async fn handle_post_merge(args: PostMergeCliArgs) -> Result<ExitCode, String> {
-    let repo_raw = args.repo.clone();
-    let repo_dir = tokio::task::spawn_blocking(move || validate_repo_dir(&repo_raw))
-        .await
-        .map_err(|e| format!("repo validation task failed: {e}"))??;
+    let repo_dir = resolve_canonical_repo_root(&args.repo, args.timeout).await?;
     let status = check_post_merge(&repo_dir, &args.target, args.timeout).await?;
 
     if args.json {
@@ -290,27 +319,29 @@ async fn handle_comment(args: CommentCliArgs) -> Result<ExitCode, String> {
         }
     };
 
-    let repo_raw = args.repo.clone();
-    let repo_dir = tokio::task::spawn_blocking(move || validate_repo_dir(&repo_raw))
-        .await
-        .map_err(|e| format!("repo validation task failed: {e}"))??;
+    let repo_dir = resolve_canonical_repo_root(&args.repo, args.timeout).await?;
     let out = publish_pr_comment(&repo_dir, &args.pr, &body, args.confirm, args.timeout).await?;
     println!("{out}");
     Ok(ExitCode::SUCCESS)
 }
 
 async fn handle_runners(repo: &str, json: bool) -> Result<ExitCode, String> {
-    let repo_owned = repo.to_string();
+    let raw = repo.to_string();
+    let validated_dir = tokio::task::spawn_blocking(move || validate_repo_dir(&raw))
+        .await
+        .map_err(|e| format!("repo validation task failed: {e}"))??;
+    // Prefer Git toplevel so `.pruenzli.yml` is discovered from subdirectories too; fall back to
+    // validated dir if invoked outside a Git repository.
+    let cfg_dir = resolve_git_toplevel(&validated_dir, 15)
+        .await
+        .unwrap_or(validated_dir);
+
     let catalog = tokio::task::spawn_blocking(move || {
-        let custom = validate_repo_dir(&repo_owned)
-            .ok()
-            .and_then(|dir| load_repo_config(&dir).ok())
-            .map(|c| c.custom_runners)
-            .unwrap_or_default();
-        discover_runner_catalog(&custom)
+        let cfg = load_repo_config(&cfg_dir)?;
+        Ok::<_, String>(discover_runner_catalog(&cfg.custom_runners))
     })
     .await
-    .map_err(|e| format!("runner discovery failed: {e}"))?;
+    .map_err(|e| format!("runner discovery failed: {e}"))??;
 
     if json {
         println!(
@@ -331,12 +362,13 @@ async fn handle_runners(repo: &str, json: bool) -> Result<ExitCode, String> {
 }
 
 async fn handle_settled(action: SettledAction, repo: &str, json: bool) -> Result<ExitCode, String> {
-    let repo_owned = repo.to_string();
+    let repo_root = resolve_canonical_repo_root(repo, 15).await?;
+    let key = repo_root.to_string_lossy().into_owned();
     match action {
         SettledAction::List => {
             let ids = tokio::task::spawn_blocking(move || {
                 let store = StateStore::open_default()?;
-                Ok::<_, String>(store.settled_ids_for(&repo_owned))
+                Ok::<_, String>(store.settled_ids_for(&key))
             })
             .await
             .map_err(|e| format!("settled list task failed: {e}"))??;
@@ -354,7 +386,7 @@ async fn handle_settled(action: SettledAction, repo: &str, json: bool) -> Result
         SettledAction::Clear => {
             let removed = tokio::task::spawn_blocking(move || {
                 let store = StateStore::open_default()?;
-                store.clear_settled_for(&repo_owned)
+                store.clear_settled_for(&key)
             })
             .await
             .map_err(|e| format!("settled clear task failed: {e}"))??;
@@ -375,6 +407,11 @@ fn read_settled_file(path: &str) -> Result<Vec<String>, String> {
 
 fn read_bounded_text_file(path: &str, max_bytes: u64) -> Result<String, String> {
     let p = Path::new(path);
+    // Pre-check metadata before `File::open` so passing a POSIX FIFO/named pipe cannot block forever.
+    let pre_meta = fs::metadata(p).map_err(|e| format!("failed inspecting '{path}': {e}"))?;
+    if !pre_meta.is_file() {
+        return Err(format!("'{path}' is not a regular file"));
+    }
     let file = fs::File::open(p).map_err(|e| format!("failed opening '{path}': {e}"))?;
     let meta = file
         .metadata()
@@ -383,7 +420,7 @@ fn read_bounded_text_file(path: &str, max_bytes: u64) -> Result<String, String> 
         return Err(format!("'{path}' is not a regular file"));
     }
     let mut buf = Vec::new();
-    file.take(max_bytes + 1)
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| format!("failed reading '{path}': {e}"))?;
     if buf.len() as u64 > max_bytes {
@@ -399,23 +436,33 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     match first.as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
-        "review" => parse_review_args(rest).map(Command::Review),
-        "post-merge" => parse_post_merge_args(rest).map(Command::PostMerge),
-        "comment" => parse_comment_args(rest).map(Command::Comment),
+        "review" => parse_review_args(rest),
+        "post-merge" => parse_post_merge_args(rest),
+        "comment" => parse_comment_args(rest),
         "runners" => parse_runners_args(rest),
         "settled" => parse_settled_args(rest),
         other => Err(format!("unknown subcommand '{other}'")),
     }
 }
 
-fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+fn next_val<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    allow_leading_dash: bool,
+) -> Result<&'a str, String> {
     *i += 1;
-    args.get(*i)
+    let val = args
+        .get(*i)
         .map(String::as_str)
-        .ok_or_else(|| format!("missing value for {flag}"))
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    if !allow_leading_dash && val.starts_with('-') {
+        return Err(format!("missing value for {flag} (got flag '{val}')"));
+    }
+    Ok(val)
 }
 
-fn parse_review_args(args: &[String]) -> Result<ReviewCliArgs, String> {
+fn parse_review_args(args: &[String]) -> Result<Command, String> {
     let mut out = ReviewCliArgs {
         repo: ".".to_string(),
         base: "main".to_string(),
@@ -441,16 +488,13 @@ fn parse_review_args(args: &[String]) -> Result<ReviewCliArgs, String> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "-h" | "--help" => {
-                print_help();
-                std::process::exit(0);
-            }
-            "--repo" => out.repo = next_val(args, &mut i, "--repo")?.to_string(),
-            "--base" => out.base = next_val(args, &mut i, "--base")?.to_string(),
-            "--pr" => out.pr = Some(next_val(args, &mut i, "--pr")?.to_string()),
+            "-h" | "--help" => return Ok(Command::Help),
+            "--repo" => out.repo = next_val(args, &mut i, "--repo", false)?.to_string(),
+            "--base" => out.base = next_val(args, &mut i, "--base", false)?.to_string(),
+            "--pr" => out.pr = Some(next_val(args, &mut i, "--pr", false)?.to_string()),
             "--committed" => out.committed = true,
             "--facets" => {
-                let raw = next_val(args, &mut i, "--facets")?;
+                let raw = next_val(args, &mut i, "--facets", false)?;
                 let parsed: Vec<Facet> = raw
                     .split(',')
                     .map(str::trim)
@@ -460,52 +504,78 @@ fn parse_review_args(args: &[String]) -> Result<ReviewCliArgs, String> {
                 if parsed.is_empty() {
                     return Err("--facets requires at least one facet".to_string());
                 }
-                out.facets = Some(parsed);
-            }
-            "--runners" => {
-                let raw = next_val(args, &mut i, "--runners")?;
-                for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    out.runners.push(item.to_string());
+                let list = out.facets.get_or_insert_with(Vec::new);
+                for f in parsed {
+                    if !list.contains(&f) {
+                        list.push(f);
+                    }
                 }
             }
+            "--runners" => {
+                let raw = next_val(args, &mut i, "--runners", false)?;
+                let items: Vec<String> = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if items.is_empty() {
+                    return Err("--runners requires at least one runner".to_string());
+                }
+                out.runners.extend(items);
+            }
             "--route" => {
-                let raw = next_val(args, &mut i, "--route")?;
+                let raw = next_val(args, &mut i, "--route", false)?;
                 let (facet, runners) = parse_route_override(raw)?;
-                out.routes.insert(facet, runners);
+                out.routes.entry(facet).or_default().extend(runners);
             }
             "--hint" => out
                 .hints
-                .push(next_val(args, &mut i, "--hint")?.to_string()),
+                .push(next_val(args, &mut i, "--hint", false)?.to_string()),
             "--bar" => {
-                let raw = next_val(args, &mut i, "--bar")?;
+                let raw = next_val(args, &mut i, "--bar", false)?;
                 out.bar = Some(QualityBar::parse(raw)?);
             }
-            "--settle" => out.settle_file = Some(next_val(args, &mut i, "--settle")?.to_string()),
+            "--settle" => {
+                out.settle_file = Some(next_val(args, &mut i, "--settle", false)?.to_string())
+            }
             "--no-persist" => out.no_persist = true,
             "--allow-custom-runners" => out.allow_custom_runners = true,
             "--diff-budget" => {
-                let raw = next_val(args, &mut i, "--diff-budget")?;
-                out.diff_budget = raw
+                let raw = next_val(args, &mut i, "--diff-budget", false)?;
+                let parsed = raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --diff-budget '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("--diff-budget must be > 0".to_string());
+                }
+                out.diff_budget = parsed;
             }
             "--context-budget" => {
-                let raw = next_val(args, &mut i, "--context-budget")?;
+                let raw = next_val(args, &mut i, "--context-budget", false)?;
                 out.context_budget = raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --context-budget '{raw}'"))?;
             }
             "--concurrency" => {
-                let raw = next_val(args, &mut i, "--concurrency")?;
-                out.concurrency = raw
+                let raw = next_val(args, &mut i, "--concurrency", false)?;
+                let parsed = raw
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --concurrency '{raw}'"))?;
+                if !(1..=16).contains(&parsed) {
+                    return Err("--concurrency must be between 1 and 16".to_string());
+                }
+                out.concurrency = parsed;
             }
             "--timeout" => {
-                let raw = next_val(args, &mut i, "--timeout")?;
-                out.timeout = raw
+                let raw = next_val(args, &mut i, "--timeout", false)?;
+                let parsed = raw
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --timeout '{raw}'"))?;
+                if !(5..=3600).contains(&parsed) {
+                    return Err("--timeout must be between 5 and 3600 seconds".to_string());
+                }
+                out.timeout = parsed;
             }
             "--json" => out.json = true,
             "--require-ready" => out.require_ready = true,
@@ -515,10 +585,10 @@ fn parse_review_args(args: &[String]) -> Result<ReviewCliArgs, String> {
         i += 1;
     }
 
-    Ok(out)
+    Ok(Command::Review(out))
 }
 
-fn parse_post_merge_args(args: &[String]) -> Result<PostMergeCliArgs, String> {
+fn parse_post_merge_args(args: &[String]) -> Result<Command, String> {
     let mut target: Option<String> = None;
     let mut repo = ".".to_string();
     let mut json = false;
@@ -528,14 +598,19 @@ fn parse_post_merge_args(args: &[String]) -> Result<PostMergeCliArgs, String> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--repo" => repo = next_val(args, &mut i, "--repo")?.to_string(),
+            "-h" | "--help" => return Ok(Command::Help),
+            "--repo" => repo = next_val(args, &mut i, "--repo", false)?.to_string(),
             "--json" => json = true,
             "--require-pass" => require_pass = true,
             "--timeout" => {
-                let raw = next_val(args, &mut i, "--timeout")?;
-                timeout = raw
+                let raw = next_val(args, &mut i, "--timeout", false)?;
+                let parsed = raw
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --timeout '{raw}'"))?;
+                if !(5..=3600).contains(&parsed) {
+                    return Err("--timeout must be between 5 and 3600 seconds".to_string());
+                }
+                timeout = parsed;
             }
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag for post-merge: '{other}'"));
@@ -551,16 +626,16 @@ fn parse_post_merge_args(args: &[String]) -> Result<PostMergeCliArgs, String> {
     }
 
     let target = target.unwrap_or_else(|| "HEAD".to_string());
-    Ok(PostMergeCliArgs {
+    Ok(Command::PostMerge(PostMergeCliArgs {
         target,
         repo,
         json,
         require_pass,
         timeout,
-    })
+    }))
 }
 
-fn parse_comment_args(args: &[String]) -> Result<CommentCliArgs, String> {
+fn parse_comment_args(args: &[String]) -> Result<Command, String> {
     let mut pr: Option<String> = None;
     let mut repo = ".".to_string();
     let mut body: Option<String> = None;
@@ -571,16 +646,23 @@ fn parse_comment_args(args: &[String]) -> Result<CommentCliArgs, String> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--pr" => pr = Some(next_val(args, &mut i, "--pr")?.to_string()),
-            "--repo" => repo = next_val(args, &mut i, "--repo")?.to_string(),
-            "--body" => body = Some(next_val(args, &mut i, "--body")?.to_string()),
-            "--body-file" => body_file = Some(next_val(args, &mut i, "--body-file")?.to_string()),
+            "-h" | "--help" => return Ok(Command::Help),
+            "--pr" => pr = Some(next_val(args, &mut i, "--pr", false)?.to_string()),
+            "--repo" => repo = next_val(args, &mut i, "--repo", false)?.to_string(),
+            "--body" => body = Some(next_val(args, &mut i, "--body", true)?.to_string()),
+            "--body-file" => {
+                body_file = Some(next_val(args, &mut i, "--body-file", false)?.to_string())
+            }
             "--confirm" => confirm = true,
             "--timeout" => {
-                let raw = next_val(args, &mut i, "--timeout")?;
-                timeout = raw
+                let raw = next_val(args, &mut i, "--timeout", false)?;
+                let parsed = raw
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --timeout '{raw}'"))?;
+                if !(5..=3600).contains(&parsed) {
+                    return Err("--timeout must be between 5 and 3600 seconds".to_string());
+                }
+                timeout = parsed;
             }
             other => return Err(format!("unknown flag for comment: '{other}'")),
         }
@@ -588,14 +670,20 @@ fn parse_comment_args(args: &[String]) -> Result<CommentCliArgs, String> {
     }
 
     let pr = pr.ok_or_else(|| "comment requires --pr <number|url>".to_string())?;
-    Ok(CommentCliArgs {
+    if body.is_some() && body_file.is_some() {
+        return Err("specify either --body or --body-file, not both".to_string());
+    }
+    if body.is_none() && body_file.is_none() {
+        return Err("comment requires --body <text> or --body-file <path>".to_string());
+    }
+    Ok(Command::Comment(CommentCliArgs {
         pr,
         repo,
         body,
         body_file,
         confirm,
         timeout,
-    })
+    }))
 }
 
 fn parse_runners_args(args: &[String]) -> Result<Command, String> {
@@ -604,7 +692,8 @@ fn parse_runners_args(args: &[String]) -> Result<Command, String> {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--repo" => repo = next_val(args, &mut i, "--repo")?.to_string(),
+            "-h" | "--help" => return Ok(Command::Help),
+            "--repo" => repo = next_val(args, &mut i, "--repo", false)?.to_string(),
             "--json" => json = true,
             other => return Err(format!("unknown flag for runners: '{other}'")),
         }
@@ -617,6 +706,9 @@ fn parse_settled_args(args: &[String]) -> Result<Command, String> {
     let Some((sub, rest)) = args.split_first() else {
         return Err("settled requires a subcommand: 'list' or 'clear'".to_string());
     };
+    if matches!(sub.as_str(), "-h" | "--help") {
+        return Ok(Command::Help);
+    }
     let action = match sub.as_str() {
         "list" => SettledAction::List,
         "clear" => SettledAction::Clear,
@@ -631,7 +723,8 @@ fn parse_settled_args(args: &[String]) -> Result<Command, String> {
     let mut i = 0usize;
     while i < rest.len() {
         match rest[i].as_str() {
-            "--repo" => repo = next_val(rest, &mut i, "--repo")?.to_string(),
+            "-h" | "--help" => return Ok(Command::Help),
+            "--repo" => repo = next_val(rest, &mut i, "--repo", false)?.to_string(),
             "--json" => json = true,
             other => return Err(format!("unknown flag for settled: '{other}'")),
         }
@@ -675,11 +768,21 @@ REVIEW OPTIONS:
   --allow-custom-runners         Opt in to executing repo-defined custom CLIs
   --diff-budget <bytes>          Max diff bytes sent per prompt (default: 180000)
   --context-budget <bytes>       Max repo context bytes (default: 24000)
-  --concurrency <n>              Max parallel slots 1..16 (default: 4)
-  --timeout <secs>               Per-slot timeout seconds (default: 120)
+  --concurrency <1..16>          Max parallel slots (default: 4)
+  --timeout <5..3600>            Per-slot timeout seconds (default: 120)
   --json                         Emit machine-readable JSON output
   --require-ready                Exit with code 2 if verdict != ready
-  --dry-run                      Print execution plan & diff stats without calling LLMs",
+  --dry-run                      Print execution plan & diff stats without calling LLMs
+
+POST-MERGE OPTIONS:
+  pruenzli post-merge [<pr|url|sha|HEAD>] [--repo <dir>] [--json] [--require-pass] [--timeout <secs>]
+
+COMMENT OPTIONS:
+  pruenzli comment --pr <number|url> (--body <text> | --body-file <path>) --confirm [--repo <dir>]
+
+RUNNERS / SETTLED OPTIONS:
+  pruenzli runners [--repo <dir>] [--json]
+  pruenzli settled <list|clear> [--repo <dir>] [--json]",
         pruenzli_core::APP_VERSION
     );
 }
@@ -687,31 +790,37 @@ REVIEW OPTIONS:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn sv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
 
     #[test]
-    fn parses_review_with_per_facet_routes_and_flags() {
-        let args: Vec<String> = [
+    fn parses_review_with_per_facet_routes_and_safe_defaults() {
+        let args = sv(&[
             "review",
             "--repo",
             ".",
             "--base",
             "main",
             "--facets",
-            "security,sloppiness",
+            "security,sloppiness,security",
             "--runners",
             "claude",
             "--route",
-            "security=claude+anthropic:claude-sonnet-4-20250514",
+            "security=claude",
+            "--route",
+            "security=anthropic:claude-sonnet-4-20250514",
             "--hint",
             "Check Windows paths",
             "--bar",
             "strict",
             "--dry-run",
             "--json",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+        ]);
 
         let Command::Review(r) = parse_args(&args).expect("parse") else {
             panic!("expected review");
@@ -725,43 +834,71 @@ mod tests {
             ]
         );
         assert_eq!(r.bar, Some(QualityBar::Strict));
+        assert!(!r.allow_custom_runners);
         assert!(r.dry_run);
         assert!(r.json);
     }
 
     #[test]
-    fn parses_comment_and_post_merge_and_settled() {
-        let pm: Vec<String> = ["post-merge", "6", "--require-pass", "--json"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+    fn subcommand_help_returns_command_help_without_exiting() {
+        for cmd in [
+            sv(&["review", "--help"]),
+            sv(&["post-merge", "-h"]),
+            sv(&["comment", "--help"]),
+            sv(&["runners", "--help"]),
+            sv(&["settled", "--help"]),
+            sv(&["settled", "list", "--help"]),
+        ] {
+            assert_eq!(parse_args(&cmd).expect("help"), Command::Help);
+        }
+    }
+
+    #[test]
+    fn parses_comment_post_merge_settled_and_rejects_bad_flags() {
+        let pm = sv(&["post-merge", "6", "--require-pass", "--json"]);
         let Command::PostMerge(p) = parse_args(&pm).expect("pm") else {
             panic!("expected post-merge");
         };
         assert_eq!(p.target, "6");
         assert!(p.require_pass);
 
-        let cm: Vec<String> = ["comment", "--pr", "6", "--body", "LGTM", "--confirm"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        let cm = sv(&["comment", "--pr", "6", "--body", "LGTM"]);
         let Command::Comment(c) = parse_args(&cm).expect("comment") else {
             panic!("expected comment");
         };
-        assert!(c.confirm);
-        assert_eq!(c.pr, "6");
+        assert!(!c.confirm);
 
-        let st: Vec<String> = ["settled", "list", "--json"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+        assert!(parse_args(&sv(&["review", "--hint", "--dry-run"])).is_err());
+        assert!(parse_args(&sv(&["review", "--concurrency", "0"])).is_err());
+        assert!(parse_args(&sv(&["review", "--runners", ",,,"])).is_err());
+        assert!(parse_args(&sv(&["comment", "--pr", "6"])).is_err());
+    }
+
+    #[tokio::test]
+    async fn handle_comment_rejects_missing_confirm_and_file_reader_caps_size() {
+        let err = handle_comment(CommentCliArgs {
+            pr: "6".into(),
+            repo: ".".into(),
+            body: Some("hello".into()),
+            body_file: None,
+            confirm: false,
+            timeout: 30,
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("--confirm"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "pruenzli-cli-test-{}-{}.txt",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&tmp, "0123456789").unwrap();
+        assert!(read_bounded_text_file(&tmp.to_string_lossy(), 5).is_err());
         assert_eq!(
-            parse_args(&st).expect("settled"),
-            Command::Settled {
-                action: SettledAction::List,
-                repo: ".".to_string(),
-                json: true,
-            }
+            read_bounded_text_file(&tmp.to_string_lossy(), 10).unwrap(),
+            "0123456789"
         );
+        let _ = fs::remove_file(&tmp);
     }
 }

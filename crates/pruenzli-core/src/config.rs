@@ -214,6 +214,7 @@ pub struct RepoConfig {
     pub focus: Vec<String>,
     pub hints: Vec<String>,
     pub published: bool,
+    #[serde(default)]
     pub published_paths: Vec<String>,
 }
 
@@ -298,18 +299,23 @@ pub fn parse_repo_config(raw: &str) -> Result<RepoConfig, String> {
                     active_section = None;
                 }
                 "published" => {
+                    cfg.published_paths.clear();
                     if val.is_empty() {
+                        cfg.published = false;
                         active_section = Some("published".to_string());
                     } else if let Some(b) = parse_bool(unquote(val)) {
                         cfg.published = b;
                         active_section = None;
-                    } else if val.starts_with('[') {
-                        cfg.published_paths = parse_inline_list(val);
+                    } else if val.starts_with('[') && val.ends_with(']') {
+                        cfg.published_paths = parse_inline_list(val)
+                            .into_iter()
+                            .filter(|s| !s.trim().is_empty())
+                            .collect();
                         cfg.published = !cfg.published_paths.is_empty();
                         active_section = None;
                     } else {
                         return Err(format!(
-                            ".pruenzli.yml:{line_no}: invalid published value '{val}' (expected bool or list of globs)"
+                            ".pruenzli.yml:{line_no}: invalid published value '{val}' (expected bool or [glob, ...])"
                         ));
                     }
                 }
@@ -1008,5 +1014,29 @@ custom_runners:
         assert_eq!(plan[1].runner.id, "gemini:gemini-2.5-pro");
 
         assert_eq!(parse_inline_list("[\"--sep\", \" \"]"), vec!["--sep", " "]);
+    }
+
+    #[test]
+    fn parses_published_as_bool_block_list_or_inline_list_and_rejects_malformed() {
+        let block = "published:\n  - \"docs/02-requirements-and-backlog.md\"\n";
+        let cfg = parse_repo_config(block).expect("block published");
+        assert!(cfg.published);
+        assert_eq!(
+            cfg.published_paths,
+            vec!["docs/02-requirements-and-backlog.md".to_string()]
+        );
+
+        let inline = "published: [\"api/*.md\", \"\"]\n";
+        let cfg2 = parse_repo_config(inline).expect("inline published");
+        assert!(cfg2.published);
+        assert_eq!(cfg2.published_paths, vec!["api/*.md".to_string()]);
+
+        let empty_inline = "published: []\n";
+        let cfg3 = parse_repo_config(empty_inline).expect("empty inline");
+        assert!(!cfg3.published);
+        assert!(cfg3.published_paths.is_empty());
+
+        assert!(parse_repo_config("published: [unclosed\n").is_err());
+        assert!(parse_repo_config("published: maybe\n").is_err());
     }
 }
