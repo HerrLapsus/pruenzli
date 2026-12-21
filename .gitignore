@@ -1,0 +1,12 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Local state & env
+.env
+.env.local
+.pruenzli/
+
+# OS
+.DS_Store
+Thumbs.db

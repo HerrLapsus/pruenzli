@@ -1,0 +1,21 @@
+bar: strict
+facets:
+  - security
+  - performance
+  - sloppiness
+  - architecture
+  - correctness
+  - contracts
+  - tests
+  - holistic
+ignore:
+  - "**/Cargo.lock"
+  - "target/**"
+focus:
+  - "crates/pruenzli-core/src/**"
+  - "crates/pruenzli-engine/src/**"
+published:
+  - "docs/02-requirements-and-backlog.md"
+hints:
+  - "Verify Windows, macOS, and Linux portability (zero shell invocation, path handling)."
+  - "Verify strict ToS compliance (INV-06): official CLIs and official HTTP APIs only."

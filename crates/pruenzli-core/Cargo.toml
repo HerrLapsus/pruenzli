@@ -1,0 +1,11 @@
+[package]
+name = "pruenzli-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure Rust review domain, diff parser, config/routing, prompts, JSON codec, and syntax highlighter"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

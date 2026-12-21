@@ -1,0 +1,16 @@
+services:
+  dev:
+    container_name: pruenzli-dev
+    build:
+      context: .
+      dockerfile: .devcontainer/Dockerfile
+    volumes:
+      - .:/workspace
+      - pruenzli-cargo-registry:/usr/local/cargo/registry
+      - pruenzli-cargo-git:/usr/local/cargo/git
+    working_dir: /workspace
+    command: sleep infinity
+
+volumes:
+  pruenzli-cargo-registry:
+  pruenzli-cargo-git:

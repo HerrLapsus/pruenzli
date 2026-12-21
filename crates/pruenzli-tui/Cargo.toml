@@ -1,0 +1,19 @@
+[package]
+name = "pruenzli-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Standalone in-process ratatui TUI binary for pruenzli"
+
+[[bin]]
+name = "pruenzli-tui"
+path = "src/main.rs"
+
+[dependencies]
+pruenzli-core.workspace = true
+pruenzli-engine.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
