@@ -2,13 +2,13 @@
 //! (`REQ-GH-01`), and basic post-merge CI check + first failing error excerpt (`REQ-POST-01`).
 
 use crate::git::expand_commit_sha_local;
-use crate::proc::{run_command_argv, ProcOptions};
+use crate::proc::{redact_secrets, run_command_argv, ProcOptions};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Maximum PR diff bytes read from `gh pr diff` (8 MB).
 const MAX_PR_DIFF_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum PR comment body size (24 KB — safely under Windows 32 KB `CreateProcessW` argv cap).
+/// Maximum PR comment body size (24 KB).
 const MAX_COMMENT_BYTES: usize = 24 * 1024;
 /// Maximum failed workflow log bytes retained for error excerpt extraction (2 MB prefix).
 const MAX_FAILED_LOG_BYTES: usize = 2 * 1024 * 1024;
@@ -24,6 +24,14 @@ pub struct PrMetadata {
     pub head_sha: String,
     pub state: String,
     pub merge_commit_sha: Option<String>,
+}
+
+/// Loaded PR metadata + unified diff + raw 8 MB truncation flag.
+#[derive(Debug, Clone)]
+pub struct PrDiffLoad {
+    pub meta: PrMetadata,
+    pub diff: String,
+    pub raw_truncated: bool,
 }
 
 /// Overall state of the basic post-merge CI check (`REQ-POST-01`).
@@ -60,6 +68,17 @@ pub struct PostMergeStatus {
     pub first_error_excerpt: Option<String>,
 }
 
+fn is_valid_github_slug(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 100
+        && seg != "."
+        && seg != ".."
+        && !seg.starts_with('-')
+        && seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// Validate a PR reference (`123`, `#123`, or `https://github.com/owner/repo/pull/123`).
 pub fn normalize_pr_ref(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -85,14 +104,20 @@ pub fn normalize_pr_ref(raw: &str) -> Result<String, String> {
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() >= 4
             && parts[2] == "pull"
-            && !parts[0].is_empty()
-            && !parts[1].is_empty()
+            && is_valid_github_slug(parts[0])
+            && is_valid_github_slug(parts[1])
             && !parts[3].is_empty()
             && parts[3].chars().all(|c| c.is_ascii_digit())
         {
+            let num: u64 = parts[3]
+                .parse()
+                .map_err(|_| format!("invalid PR number in URL '{trimmed}'"))?;
+            if num == 0 {
+                return Err("PR number must be >= 1".to_string());
+            }
             return Ok(format!(
-                "https://github.com/{}/{}/pull/{}",
-                parts[0], parts[1], parts[3]
+                "https://github.com/{}/{}/pull/{num}",
+                parts[0], parts[1]
             ));
         }
     }
@@ -148,7 +173,7 @@ pub async fn load_pr(
     repo_dir: &Path,
     pr_ref: &str,
     timeout_secs: u64,
-) -> Result<(PrMetadata, String), String> {
+) -> Result<PrDiffLoad, String> {
     let safe_ref = normalize_pr_ref(pr_ref)?;
     let meta = fetch_pr_metadata(repo_dir, &safe_ref, timeout_secs).await?;
 
@@ -169,11 +194,15 @@ pub async fn load_pr(
         return Err(format!(
             "gh pr diff failed (exit {}): {}",
             diff_out.exit_code,
-            diff_out.stderr.trim()
+            redact_secrets(diff_out.stderr.trim())
         ));
     }
 
-    Ok((meta, diff_out.stdout))
+    Ok(PrDiffLoad {
+        meta,
+        diff: diff_out.stdout,
+        raw_truncated: diff_out.stdout_truncated,
+    })
 }
 
 async fn fetch_pr_metadata(
@@ -204,7 +233,7 @@ async fn fetch_pr_metadata(
         return Err(format!(
             "gh pr view '{safe_ref}' failed (exit {}): {}",
             out.exit_code,
-            out.stderr.trim()
+            redact_secrets(out.stderr.trim())
         ));
     }
 
@@ -228,8 +257,8 @@ async fn fetch_pr_metadata(
     })
 }
 
-/// Publish a comment to a GitHub PR via `gh pr comment`, strictly requiring `confirm == true`
-/// (`REQ-GH-01`) and passing `--body=<bounded>` as a single argv token safe on Windows.
+/// Publish a comment to a GitHub PR via `gh pr comment --body-file -` (stdin avoids Windows 32 KB
+/// `CreateProcessW` command-line limits completely), strictly requiring `confirm == true` (`REQ-GH-01`).
 pub async fn publish_pr_comment(
     repo_dir: &Path,
     pr_ref: &str,
@@ -249,14 +278,20 @@ pub async fn publish_pr_comment(
         return Err("PR comment body cannot be empty".to_string());
     }
     let (bounded, _) = pruenzli_core::diff::truncate_utf8(trimmed, MAX_COMMENT_BYTES);
-    let body_arg = format!("--body={bounded}");
 
     let out = run_command_argv(
         "gh",
-        &["pr".to_string(), "comment".to_string(), safe_ref, body_arg],
+        &[
+            "pr".to_string(),
+            "comment".to_string(),
+            "--body-file".to_string(),
+            "-".to_string(),
+            "--".to_string(),
+            safe_ref,
+        ],
         ProcOptions {
             cwd: Some(repo_dir),
-            stdin: None,
+            stdin: Some(bounded.as_bytes()),
             timeout_secs: timeout_secs.min(60),
             max_stdout_bytes: 64 * 1024,
             keep_prefix_on_overflow: false,
@@ -268,7 +303,7 @@ pub async fn publish_pr_comment(
         return Err(format!(
             "gh pr comment failed (exit {}): {}",
             out.exit_code,
-            out.stderr.trim()
+            redact_secrets(out.stderr.trim())
         ));
     }
 
@@ -341,7 +376,7 @@ pub async fn check_post_merge(
         return Err(format!(
             "gh run list --commit {commit_sha} failed (exit {}): {}",
             runs_out.exit_code,
-            runs_out.stderr.trim()
+            redact_secrets(runs_out.stderr.trim())
         ));
     }
 
@@ -467,7 +502,6 @@ async fn resolve_full_commit_sha(
         return Ok(local);
     }
 
-    // Fallback to GitHub API for commits not fetched locally yet.
     if !(raw.eq_ignore_ascii_case("HEAD")
         || ((4..=40).contains(&raw.len()) && raw.chars().all(|c| c.is_ascii_hexdigit())))
     {
@@ -531,14 +565,14 @@ async fn fetch_first_failed_excerpt(
     .await
     .ok()?;
 
-    if out.stdout.trim().is_empty() {
+    if out.exit_code != 0 || out.stdout.trim().is_empty() {
         return None;
     }
 
     Some(extract_first_error_excerpt(&out.stdout))
 }
 
-/// Extract a compact, high-signal first error excerpt (<= 4 KB) from a failed workflow log.
+/// Extract a compact, high-signal, secret-redacted first error excerpt (<= 4 KB) from a failed log.
 pub fn extract_first_error_excerpt(log: &str) -> String {
     let lines: Vec<&str> = log.lines().collect();
     let hit = lines.iter().position(|line| {
@@ -563,7 +597,7 @@ pub fn extract_first_error_excerpt(log: &str) -> String {
         }
     };
 
-    let joined = slice.join("\n");
+    let joined = redact_secrets(&slice.join("\n"));
     let (bounded, truncated) = pruenzli_core::diff::truncate_utf8(&joined, 4000);
     if truncated {
         format!("{bounded}\n...[excerpt truncated]")
@@ -577,7 +611,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_pr_ref_accepts_numbers_and_urls_and_rejects_flags() {
+    fn normalize_pr_ref_accepts_numbers_and_urls_and_rejects_flags_and_bad_slugs() {
         assert_eq!(normalize_pr_ref("42").unwrap(), "42");
         assert_eq!(normalize_pr_ref("#42").unwrap(), "42");
         assert_eq!(
@@ -585,16 +619,26 @@ mod tests {
             "https://github.com/HerrLapsus/pruenzli/pull/6"
         );
         assert!(normalize_pr_ref("0").is_err());
+        assert!(normalize_pr_ref("https://github.com/HerrLapsus/pruenzli/pull/0").is_err());
+        assert!(normalize_pr_ref("https://github.com/../pruenzli/pull/6").is_err());
         assert!(normalize_pr_ref("--web").is_err());
         assert!(normalize_pr_ref("https://evil.example/a/b/pull/1").is_err());
     }
 
+    #[tokio::test]
+    async fn publish_pr_comment_refuses_without_confirm() {
+        let err = publish_pr_comment(Path::new("."), "6", "hello", false, 10)
+            .await
+            .unwrap_err();
+        assert!(err.contains("confirmation"));
+    }
+
     #[test]
-    fn extract_first_error_excerpt_focuses_on_first_error_context() {
-        let log =
-            "step 1 ok\nstep 2 ok\nerror[E0425]: cannot find value `x`\n  --> src/lib.rs:10:5\n";
+    fn extract_first_error_excerpt_focuses_on_first_error_context_and_redacts_secrets() {
+        let log = "step 1 ok\nerror: auth failed with Bearer sk-ant-1234567890abcdef\n  --> src/lib.rs:10:5\n";
         let excerpt = extract_first_error_excerpt(log);
-        assert!(excerpt.contains("error[E0425]"));
         assert!(excerpt.contains("src/lib.rs:10:5"));
+        assert!(!excerpt.contains("1234567890"));
+        assert!(excerpt.contains("[REDACTED]"));
     }
 }

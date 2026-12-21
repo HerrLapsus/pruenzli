@@ -1,17 +1,20 @@
 //! Official ToS-compliant CLI & HTTPS API runners (`INV-06`) plus user-defined custom read-only
 //! CLI runners (`REQ-RUN-01`).
 
-use crate::proc::{executable_on_path, redact_secrets, run_command_argv, ProcOptions};
-use pruenzli_core::config::{CustomRunnerConfig, PromptMode};
+use crate::proc::{
+    redact_secrets, resolve_executable_path, resolve_safe_custom_executable, run_command_argv,
+    ProcOptions,
+};
+use pruenzli_core::config::{validate_model_name, CustomRunnerConfig, PromptMode};
 use pruenzli_core::review::{RunnerKind, RunnerSpec};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// Maximum stdout accepted from a runner response (4 MB).
+/// Maximum stdout / HTTP response body accepted from a runner (4 MB).
 const MAX_RUNNER_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum arg-placeholder prompt bytes (24 KB — safely under Windows 32 KB `CreateProcessW` cap).
+/// Maximum total argv bytes in `ArgPlaceholder` mode (24 KB — safely under Windows 32 KB cap).
 const MAX_ARG_PROMPT_BYTES: usize = 24 * 1024;
 
 /// Configured status of an available runner shown in GUI, TUI, and CLI diagnostics.
@@ -29,6 +32,7 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(15))
                 .timeout(Duration::from_secs(180))
                 .user_agent(concat!("pruenzli/", env!("CARGO_PKG_VERSION")))
@@ -41,17 +45,24 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
 
 /// Inspect PATH and environment variables (read-only) to build the live runner catalog.
 pub fn discover_runner_catalog(custom_runners: &[CustomRunnerConfig]) -> Vec<RunnerCatalogEntry> {
-    let claude_ok = executable_on_path("claude");
-    let codex_ok = executable_on_path("codex");
-    let gemini_cli_ok = executable_on_path("gemini");
+    let claude_ok = resolve_executable_path("claude", true).is_some();
+    let codex_ok = resolve_executable_path("codex", true).is_some();
+    let gemini_cli_ok = resolve_executable_path("gemini", true).is_some();
 
     let anthropic_ok = env_non_empty("ANTHROPIC_API_KEY");
     let openai_ok = env_non_empty("OPENAI_API_KEY");
     let gemini_api_ok = env_non_empty("GEMINI_API_KEY") || env_non_empty("GOOGLE_API_KEY");
-    let compat_url = std::env::var("PRUENZLI_COMPAT_BASE_URL")
+    let compat_status = std::env::var("PRUENZLI_COMPAT_BASE_URL")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|raw| validate_compat_base_url(&raw));
+
+    let (compat_ok, compat_detail) = match compat_status {
+        Some(Ok(safe_url)) => (true, format!("PRUENZLI_COMPAT_BASE_URL={safe_url}")),
+        Some(Err(err)) => (false, format!("invalid PRUENZLI_COMPAT_BASE_URL: {err}")),
+        None => (false, "set PRUENZLI_COMPAT_BASE_URL".to_string()),
+    };
 
     let mut entries = vec![
         RunnerCatalogEntry {
@@ -124,28 +135,24 @@ pub fn discover_runner_catalog(custom_runners: &[CustomRunnerConfig]) -> Vec<Run
             id: "openai-compat".into(),
             kind: RunnerKind::OpenAiCompat,
             label: "OpenAI-Compatible API".into(),
-            configured: compat_url.is_some(),
-            detail: match compat_url {
-                Some(u) => format!("PRUENZLI_COMPAT_BASE_URL={u}"),
-                None => "set PRUENZLI_COMPAT_BASE_URL".into(),
-            },
+            configured: compat_ok,
+            detail: compat_detail,
         },
     ];
 
     for custom in custom_runners {
-        let on_path = executable_on_path(&custom.command);
+        let safe_resolved = resolve_safe_custom_executable(&custom.command);
         entries.push(RunnerCatalogEntry {
             id: format!("custom:{}", custom.name),
             kind: RunnerKind::CustomCli,
             label: format!("Custom CLI: {}", custom.name),
-            configured: on_path,
-            detail: if on_path {
-                format!(
+            configured: safe_resolved.is_ok(),
+            detail: match safe_resolved {
+                Ok(_) => format!(
                     "`{}` (requires allow_custom_runners opt-in)",
                     custom.command
-                )
-            } else {
-                format!("`{}` not found on PATH", custom.command)
+                ),
+                Err(reason) => reason,
             },
         });
     }
@@ -160,7 +167,7 @@ fn env_non_empty(key: &str) -> bool {
 }
 
 /// Validate that a base URL for `openai-compat` is `https://` (or loopback `http://` for local
-/// Ollama/vLLM servers). Rejects arbitrary cleartext remote HTTP and credentialed URLs.
+/// Ollama/vLLM servers). Rejects cleartext remote HTTP, embedded credentials, queries, and fragments.
 pub fn validate_compat_base_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -170,6 +177,11 @@ pub fn validate_compat_base_url(raw: &str) -> Result<String, String> {
         .map_err(|e| format!("invalid PRUENZLI_COMPAT_BASE_URL: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("PRUENZLI_COMPAT_BASE_URL must not embed credentials in URL".to_string());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(
+            "PRUENZLI_COMPAT_BASE_URL must not contain a query string or fragment".to_string(),
+        );
     }
     match parsed.scheme() {
         "https" => Ok(trimmed.to_string()),
@@ -199,6 +211,10 @@ pub async fn execute_prompt(
     allow_custom_runners: bool,
     timeout_secs: u64,
 ) -> Result<String, String> {
+    if let Some(model) = &runner.model {
+        validate_model_name(model)?;
+    }
+
     let res = match runner.kind {
         RunnerKind::Claude => {
             run_claude_cli(runner, system_prompt, user_prompt, repo_dir, timeout_secs).await
@@ -250,6 +266,16 @@ pub async fn execute_prompt(
     res.map_err(|e| redact_secrets(&e))
 }
 
+async fn resolve_official_cli(name: &'static str) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        resolve_executable_path(name, true)
+            .map(|p| p.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("official `{name}` CLI was not found on PATH"))
+    })
+    .await
+    .map_err(|e| format!("failed resolving `{name}` on PATH: {e}"))?
+}
+
 async fn run_claude_cli(
     runner: &RunnerSpec,
     system_prompt: &str,
@@ -257,6 +283,7 @@ async fn run_claude_cli(
     repo_dir: &Path,
     timeout_secs: u64,
 ) -> Result<String, String> {
+    let exe = resolve_official_cli("claude").await?;
     let mut args = vec![
         "-p".to_string(),
         "--output-format".to_string(),
@@ -270,7 +297,7 @@ async fn run_claude_cli(
     }
     let combined = format!("{system_prompt}\n\n{user_prompt}");
     let out = run_command_argv(
-        "claude",
+        &exe,
         &args,
         ProcOptions {
             cwd: Some(repo_dir),
@@ -299,6 +326,7 @@ async fn run_codex_cli(
     repo_dir: &Path,
     timeout_secs: u64,
 ) -> Result<String, String> {
+    let exe = resolve_official_cli("codex").await?;
     let mut args = vec![
         "exec".to_string(),
         "--sandbox".to_string(),
@@ -312,7 +340,7 @@ async fn run_codex_cli(
 
     let combined = format!("{system_prompt}\n\n{user_prompt}");
     let out = run_command_argv(
-        "codex",
+        &exe,
         &args,
         ProcOptions {
             cwd: Some(repo_dir),
@@ -341,6 +369,7 @@ async fn run_gemini_cli(
     repo_dir: &Path,
     timeout_secs: u64,
 ) -> Result<String, String> {
+    let exe = resolve_official_cli("gemini").await?;
     let mut args = vec!["--output-format".to_string(), "text".to_string()];
     if let Some(model) = &runner.model {
         args.push("-m".to_string());
@@ -348,7 +377,7 @@ async fn run_gemini_cli(
     }
     let combined = format!("{system_prompt}\n\n{user_prompt}");
     let out = run_command_argv(
-        "gemini",
+        &exe,
         &args,
         ProcOptions {
             cwd: Some(repo_dir),
@@ -378,8 +407,12 @@ async fn run_custom_cli(
     repo_dir: &Path,
     timeout_secs: u64,
 ) -> Result<String, String> {
-    // Re-validate immediately before spawn (defense in depth).
     cfg.validate()?;
+    let cmd_owned = cfg.command.clone();
+    let safe_exe = tokio::task::spawn_blocking(move || resolve_safe_custom_executable(&cmd_owned))
+        .await
+        .map_err(|e| format!("failed resolving custom runner: {e}"))??;
+    let exe_str = safe_exe.to_string_lossy().into_owned();
 
     let combined = format!("{system_prompt}\n\n{user_prompt}");
     let model_val = runner
@@ -397,18 +430,22 @@ async fn run_custom_cli(
             Some(combined.as_bytes())
         }
         PromptMode::ArgPlaceholder => {
-            if combined.len() > MAX_ARG_PROMPT_BYTES {
-                return Err(format!(
-                    "custom runner '{}' uses arg-placeholder mode, but prompt ({} bytes) exceeds 24 KB argv safety limit; switch prompt_mode to 'stdin' or lower --diff-budget",
-                    cfg.name,
-                    combined.len()
-                ));
-            }
             for arg in &cfg.args {
                 resolved_args.push(
                     arg.replace("{model}", model_val)
                         .replace("{prompt}", &combined),
                 );
+            }
+            let total_argv_bytes: usize = exe_str.len()
+                + resolved_args
+                    .iter()
+                    .map(|a| a.len().saturating_add(4))
+                    .sum::<usize>();
+            if total_argv_bytes > MAX_ARG_PROMPT_BYTES {
+                return Err(format!(
+                    "custom runner '{}' expanded argv ({total_argv_bytes} bytes) exceeds 24 KB safety limit; switch prompt_mode to 'stdin' or lower --diff-budget",
+                    cfg.name
+                ));
             }
             None
         }
@@ -416,7 +453,7 @@ async fn run_custom_cli(
 
     let effective_timeout = cfg.timeout_secs.unwrap_or(timeout_secs).clamp(1, 3600);
     let out = run_command_argv(
-        &cfg.command,
+        &exe_str,
         &resolved_args,
         ProcOptions {
             cwd: Some(repo_dir),
@@ -437,6 +474,34 @@ async fn run_custom_cli(
         ));
     }
     Ok(out.stdout)
+}
+
+async fn read_response_text_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(format!(
+                "{label} response Content-Length ({len} bytes) exceeds {max_bytes} byte limit"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed reading {label} response stream: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "{label} response exceeded {max_bytes} byte safety limit"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 async fn run_anthropic_api(
@@ -476,10 +541,7 @@ async fn run_anthropic_api(
         .map_err(|e| format!("Anthropic API request failed: {e}"))?;
 
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("failed reading Anthropic API response: {e}"))?;
+    let text = read_response_text_bounded(resp, MAX_RUNNER_OUTPUT_BYTES, "Anthropic API").await?;
     if !status.is_success() {
         return Err(format!("Anthropic API HTTP {status}: {}", snippet(&text)));
     }
@@ -599,10 +661,7 @@ async fn post_openai_chat(
         .await
         .map_err(|e| format!("{label} request failed: {e}"))?;
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("failed reading {label} response: {e}"))?;
+    let text = read_response_text_bounded(resp, MAX_RUNNER_OUTPUT_BYTES, label).await?;
     if !status.is_success() {
         return Err(format!("{label} HTTP {status}: {}", snippet(&text)));
     }
@@ -633,7 +692,12 @@ async fn run_gemini_api(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "GEMINI_API_KEY (or GOOGLE_API_KEY) is not set".to_string())?;
     let model = runner.model.as_deref().unwrap_or("gemini-2.5-pro");
-    pruenzli_core::config::validate_model_name(model)?;
+    validate_model_name(model)?;
+    if model.contains('/') || model.contains(':') || model.contains('@') {
+        return Err(format!(
+            "invalid Gemini model identifier '{model}' (cannot contain '/', ':', or '@')"
+        ));
+    }
 
     let url =
         format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
@@ -648,7 +712,6 @@ async fn run_gemini_api(
         }]
     });
 
-    // Pass API key via `x-goog-api-key` header (NEVER in query string so keys never hit URLs/logs).
     let resp = client
         .post(&url)
         .timeout(Duration::from_secs(timeout_secs.clamp(5, 600)))
@@ -659,10 +722,7 @@ async fn run_gemini_api(
         .map_err(|e| format!("Gemini API request failed: {e}"))?;
 
     let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| format!("failed reading Gemini API response: {e}"))?;
+    let text = read_response_text_bounded(resp, MAX_RUNNER_OUTPUT_BYTES, "Gemini API").await?;
     if !status.is_success() {
         return Err(format!("Gemini API HTTP {status}: {}", snippet(&text)));
     }
@@ -697,12 +757,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validate_compat_base_url_enforces_https_or_loopback() {
+    fn validate_compat_base_url_enforces_https_or_loopback_without_query_or_creds() {
         assert!(validate_compat_base_url("https://api.example.com/v1").is_ok());
         assert!(validate_compat_base_url("http://127.0.0.1:11434/v1").is_ok());
         assert!(validate_compat_base_url("http://localhost:8000/v1").is_ok());
         assert!(validate_compat_base_url("http://192.168.1.50:8000/v1").is_err());
         assert!(validate_compat_base_url("https://user:pass@api.example.com/v1").is_err());
+        assert!(validate_compat_base_url("https://api.example.com/v1?x=1").is_err());
+        assert!(validate_compat_base_url("https://api.example.com/v1#frag").is_err());
     }
 
     #[tokio::test]

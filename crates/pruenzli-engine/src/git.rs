@@ -1,11 +1,12 @@
 //! Local Git repository validation, safe diff loading, `.pruenzli.yml` loading, and bounded
 //! symlink-safe context doc loading.
 
-use crate::proc::{run_command_argv, ProcOptions};
+use crate::proc::{redact_secrets, run_command_argv, strip_windows_verbatim_prefix, ProcOptions};
 use pruenzli_core::config::{parse_repo_config, RepoConfig};
 use pruenzli_core::diff::truncate_utf8;
 use pruenzli_core::review::ContextDoc;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 /// Maximum unified diff size loaded from git (8 MB).
@@ -14,6 +15,14 @@ pub const MAX_GIT_DIFF_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONFIG_BYTES: usize = 128 * 1024;
 /// Maximum size of any single context document before truncation (24 KB).
 const MAX_SINGLE_DOC_BYTES: usize = 24 * 1024;
+
+/// Local diff load result including `head_sha` and raw 8 MB truncation flag.
+#[derive(Debug, Clone)]
+pub struct LocalDiffLoad {
+    pub diff: String,
+    pub head_sha: Option<String>,
+    pub raw_truncated: bool,
+}
 
 /// Cross-platform absolute path check accepting POSIX `/...`, Windows drive-rooted `C:\...` /
 /// `C:/...`, and Windows UNC `\\server\share\...`, while rejecting drive-relative `C:foo`.
@@ -56,7 +65,7 @@ pub fn validate_git_ref(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// Validate and canonicalize a local repository directory path.
+/// Validate and canonicalize a local repository directory path (stripping Windows `\\?\` prefix).
 pub fn validate_repo_dir(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
@@ -69,7 +78,9 @@ pub fn validate_repo_dir(raw: &str) -> Result<PathBuf, String> {
     if !path.is_dir() {
         return Err(format!("repository path is not a directory: '{trimmed}'"));
     }
-    fs::canonicalize(&path).map_err(|e| format!("failed to canonicalize '{trimmed}': {e}"))
+    let canon =
+        fs::canonicalize(&path).map_err(|e| format!("failed to canonicalize '{trimmed}': {e}"))?;
+    Ok(strip_windows_verbatim_prefix(&canon))
 }
 
 /// Verify that `repo_dir` is inside a Git worktree and return its canonical top-level path.
@@ -91,17 +102,24 @@ pub async fn resolve_git_toplevel(repo_dir: &Path, timeout_secs: u64) -> Result<
         return Err(format!(
             "'{}' is not a git repository: {}",
             repo_dir.display(),
-            out.stderr.trim()
+            redact_secrets(out.stderr.trim())
         ));
     }
-    let toplevel = out.stdout.trim();
+    let toplevel = out.stdout.trim().to_string();
     if toplevel.is_empty() {
         return Err(format!(
             "git rev-parse returned empty toplevel for '{}'",
             repo_dir.display()
         ));
     }
-    fs::canonicalize(toplevel).map_err(|e| format!("failed to canonicalize git root: {e}"))
+
+    tokio::task::spawn_blocking(move || {
+        let canon = fs::canonicalize(&toplevel)
+            .map_err(|e| format!("failed to canonicalize git root: {e}"))?;
+        Ok(strip_windows_verbatim_prefix(&canon))
+    })
+    .await
+    .map_err(|e| format!("git root canonicalize task failed: {e}"))?
 }
 
 /// Load a unified diff against `base_ref` (using `merge-base` when available) plus current `HEAD` SHA.
@@ -110,7 +128,7 @@ pub async fn load_local_diff(
     base_ref: &str,
     committed_only: bool,
     timeout_secs: u64,
-) -> Result<(String, Option<String>), String> {
+) -> Result<LocalDiffLoad, String> {
     let safe_base = validate_git_ref(base_ref)?;
 
     let head_sha = run_command_argv(
@@ -130,7 +148,6 @@ pub async fn load_local_diff(
     .map(|o| o.stdout.trim().to_string())
     .filter(|s| !s.is_empty());
 
-    // Compute merge-base when comparing against a branch/ref other than HEAD.
     let diff_base = if safe_base == "HEAD" {
         "HEAD".to_string()
     } else {
@@ -167,6 +184,7 @@ pub async fn load_local_diff(
     } else {
         args.push(diff_base);
     }
+    args.push("--".to_string());
 
     let diff_out = run_command_argv(
         "git",
@@ -185,11 +203,15 @@ pub async fn load_local_diff(
         return Err(format!(
             "git diff against '{safe_base}' failed (exit {}): {}",
             diff_out.exit_code,
-            diff_out.stderr.trim()
+            redact_secrets(diff_out.stderr.trim())
         ));
     }
 
-    Ok((diff_out.stdout, head_sha))
+    Ok(LocalDiffLoad {
+        diff: diff_out.stdout,
+        head_sha,
+        raw_truncated: diff_out.stdout_truncated,
+    })
 }
 
 /// Expand a full or short commit SHA via `git rev-parse --verify <sha>^{commit}`.
@@ -222,37 +244,52 @@ pub async fn expand_commit_sha_local(repo_dir: &Path, sha: &str) -> Option<Strin
     None
 }
 
-/// Safely read a file strictly contained within `repo_root` (blocking symlinks that escape the repo)
-/// up to `max_bytes`.
+/// Safely stream-read at most `max_bytes` from a file strictly contained inside `canon_root`
+/// (blocking symlinks escaping the repository and preventing OOM on huge files).
 fn read_repo_file_bounded(
-    repo_root: &Path,
+    canon_root: &Path,
     candidate: &Path,
     max_bytes: usize,
 ) -> Result<Option<(String, bool)>, String> {
     if !candidate.exists() {
         return Ok(None);
     }
-    let canon_root = fs::canonicalize(repo_root)
-        .map_err(|e| format!("failed to canonicalize repo root: {e}"))?;
     let canon_file = match fs::canonicalize(candidate) {
         Ok(p) => p,
         Err(_) => return Ok(None),
     };
-    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+    if !canon_file.starts_with(canon_root) {
         return Ok(None);
     }
 
-    let bytes = fs::read(&canon_file)
+    let file = fs::File::open(&canon_file)
+        .map_err(|e| format!("failed opening '{}': {e}", candidate.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed reading metadata for '{}': {e}", candidate.display()))?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+
+    let read_cap = (max_bytes as u64).saturating_add(4);
+    let mut raw_buf = Vec::new();
+    file.take(read_cap)
+        .read_to_end(&mut raw_buf)
         .map_err(|e| format!("failed reading '{}': {e}", candidate.display()))?;
-    let text = String::from_utf8_lossy(&bytes);
-    let (head, truncated) = truncate_utf8(&text, max_bytes);
-    Ok(Some((head.to_string(), truncated)))
+
+    let overflowed = raw_buf.len() > max_bytes;
+    let text = String::from_utf8_lossy(&raw_buf);
+    let (head, utf8_cut) = truncate_utf8(&text, max_bytes);
+    Ok(Some((head.to_string(), overflowed || utf8_cut)))
 }
 
 /// Load `.pruenzli.yml` from `repo_dir` (returning defaults if absent).
 pub fn load_repo_config(repo_dir: &Path) -> Result<RepoConfig, String> {
+    let canon_root =
+        fs::canonicalize(repo_dir).map_err(|e| format!("failed to canonicalize repo root: {e}"))?;
     let cfg_path = repo_dir.join(".pruenzli.yml");
-    let Some((content, truncated)) = read_repo_file_bounded(repo_dir, &cfg_path, MAX_CONFIG_BYTES)?
+    let Some((content, truncated)) =
+        read_repo_file_bounded(&canon_root, &cfg_path, MAX_CONFIG_BYTES)?
     else {
         return Ok(RepoConfig::default());
     };
@@ -263,11 +300,15 @@ pub fn load_repo_config(repo_dir: &Path) -> Result<RepoConfig, String> {
 }
 
 /// Load bounded repository context docs (`AGENTS.md`, `CLAUDE.md`, `README.md`, `docs/*.md`,
-/// `docs/adr/*.md`) safely contained inside `repo_dir`.
+/// `docs/adr/*.md`) safely contained inside `repo_dir` (checking canonical dir containment before
+/// `read_dir` so symlinked `docs/` directories can never enumerate outside the repo).
 pub fn load_context_docs(repo_dir: &Path, total_budget_bytes: usize) -> Vec<ContextDoc> {
     if total_budget_bytes == 0 {
         return Vec::new();
     }
+    let Ok(canon_root) = fs::canonicalize(repo_dir) else {
+        return Vec::new();
+    };
 
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     for root_doc in ["AGENTS.md", "CLAUDE.md", "README.md"] {
@@ -279,7 +320,13 @@ pub fn load_context_docs(repo_dir: &Path, total_budget_bytes: usize) -> Vec<Cont
 
     for sub in ["docs", "docs/adr"] {
         let dir = repo_dir.join(sub);
-        if let Ok(entries) = fs::read_dir(&dir) {
+        let Ok(canon_dir) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !canon_dir.starts_with(&canon_root) || !canon_dir.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&canon_dir) {
             let mut md_files: Vec<(String, PathBuf)> = entries
                 .filter_map(Result::ok)
                 .filter_map(|e| {
@@ -305,7 +352,7 @@ pub fn load_context_docs(repo_dir: &Path, total_budget_bytes: usize) -> Vec<Cont
             break;
         }
         let cap = remaining.min(MAX_SINGLE_DOC_BYTES);
-        if let Ok(Some((content, truncated))) = read_repo_file_bounded(repo_dir, &path, cap) {
+        if let Ok(Some((content, truncated))) = read_repo_file_bounded(&canon_root, &path, cap) {
             if !content.trim().is_empty() {
                 remaining = remaining.saturating_sub(content.len());
                 docs.push(ContextDoc {

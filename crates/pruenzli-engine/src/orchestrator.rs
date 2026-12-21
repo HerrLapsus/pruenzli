@@ -17,7 +17,7 @@ use pruenzli_core::review::{
     apply_settled, evaluate_bar, merge_findings, ChatMessage, ChatRole, ContextDoc, ExecutionSlot,
     Facet, Finding, HintAnswer, QualityBar, ReviewResult, ReviewTarget, RunnerSpec, TaskFailure,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -132,9 +132,30 @@ struct PreparedReview {
 }
 
 async fn prepare_review(req: &ReviewRequest) -> Result<PreparedReview, String> {
-    let raw_dir = validate_repo_dir(&req.repo_dir)?;
+    let repo_dir_raw = req.repo_dir.clone();
+    let raw_dir = tokio::task::spawn_blocking(move || validate_repo_dir(&repo_dir_raw))
+        .await
+        .map_err(|e| format!("repo validation task failed: {e}"))??;
     let repo_root = resolve_git_toplevel(&raw_dir, req.timeout_secs).await?;
-    let cfg = load_repo_config(&repo_root)?;
+
+    let context_budget = req.context_budget_bytes.min(200_000);
+    let repo_for_fs = repo_root.clone();
+    let need_auto_runner = req.runners.is_empty();
+    let (cfg, context_docs, auto_runner_id) = tokio::task::spawn_blocking(move || {
+        let cfg = load_repo_config(&repo_for_fs)?;
+        let docs = load_context_docs(&repo_for_fs, context_budget);
+        let auto_runner = if need_auto_runner && cfg.default_runners.is_empty() {
+            discover_runner_catalog(&cfg.custom_runners)
+                .into_iter()
+                .find(|c| c.configured && c.kind != pruenzli_core::review::RunnerKind::CustomCli)
+                .map(|c| c.id)
+        } else {
+            None
+        };
+        Ok::<_, String>((cfg, docs, auto_runner))
+    })
+    .await
+    .map_err(|e| format!("repo context loader task failed: {e}"))??;
 
     let bar = req.bar.unwrap_or(cfg.bar);
     let facets = match &req.facets {
@@ -147,13 +168,7 @@ async fn prepare_review(req: &ReviewRequest) -> Result<PreparedReview, String> {
     } else if !cfg.default_runners.is_empty() {
         cfg.default_runners.clone()
     } else {
-        // Auto-select the first configured built-in runner if none specified.
-        let catalog = discover_runner_catalog(&cfg.custom_runners);
-        catalog
-            .into_iter()
-            .find(|c| c.configured && c.kind != pruenzli_core::review::RunnerKind::CustomCli)
-            .map(|c| vec![c.id])
-            .unwrap_or_else(|| vec!["claude".to_string()])
+        vec![auto_runner_id.unwrap_or_else(|| "claude".to_string())]
     };
 
     let default_runners: Vec<RunnerSpec> = runner_strings
@@ -169,20 +184,26 @@ async fn prepare_review(req: &ReviewRequest) -> Result<PreparedReview, String> {
         &cfg.custom_runners,
     )?;
 
-    let (raw_diff, target, pr_title, pr_body) = if let Some(pr_ref) = &req.pr_ref {
-        let (meta, diff) = load_pr(&repo_root, pr_ref, req.timeout_secs).await?;
+    let (raw_diff, raw_truncated, target, pr_title, pr_body) = if let Some(pr_ref) = &req.pr_ref {
+        let loaded = load_pr(&repo_root, pr_ref, req.timeout_secs).await?;
         let target = ReviewTarget {
             repo_dir: repo_root.to_string_lossy().into_owned(),
-            base_ref: meta.base_ref.clone(),
-            pr_number: Some(meta.number),
-            pr_url: Some(meta.url.clone()),
-            pr_title: Some(meta.title.clone()),
-            head_sha: Some(meta.head_sha.clone()),
+            base_ref: loaded.meta.base_ref.clone(),
+            pr_number: Some(loaded.meta.number),
+            pr_url: Some(loaded.meta.url.clone()),
+            pr_title: Some(loaded.meta.title.clone()),
+            head_sha: Some(loaded.meta.head_sha.clone()),
             committed_only: true,
         };
-        (diff, target, Some(meta.title), Some(meta.body))
+        (
+            loaded.diff,
+            loaded.raw_truncated,
+            target,
+            Some(loaded.meta.title),
+            Some(loaded.meta.body),
+        )
     } else {
-        let (diff, head_sha) = load_local_diff(
+        let loaded = load_local_diff(
             &repo_root,
             &req.base_ref,
             req.committed_only,
@@ -195,19 +216,17 @@ async fn prepare_review(req: &ReviewRequest) -> Result<PreparedReview, String> {
             pr_number: None,
             pr_url: None,
             pr_title: None,
-            head_sha,
+            head_sha: loaded.head_sha,
             committed_only: req.committed_only,
         };
-        (diff, target, None, None)
+        (loaded.diff, loaded.raw_truncated, target, None, None)
     };
 
     let parsed_files = parse_unified_diff(&raw_diff);
     let filtered_files = filter_diff_files(parsed_files, &cfg.ignore, &cfg.focus);
     let diff_budget = req.diff_budget_bytes.clamp(4_096, 2_000_000);
-    let (diff_text, diff_truncated) = render_filtered_diff(&filtered_files, diff_budget);
-
-    let context_budget = req.context_budget_bytes.min(200_000);
-    let context_docs = load_context_docs(&repo_root, context_budget);
+    let (diff_text, budget_truncated) = render_filtered_diff(&filtered_files, diff_budget);
+    let diff_truncated = raw_truncated || budget_truncated;
 
     let mut hints = cfg.hints.clone();
     for h in &req.extra_hints {
@@ -260,7 +279,7 @@ pub async fn run_review(
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let seq = REVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
-    let review_id = format!("rev-{now}-{seq}");
+    let review_id = format!("rev-{now}-{}-{seq}", std::process::id());
 
     let unique_runners: Vec<String> = prepared
         .plan
@@ -288,7 +307,7 @@ pub async fn run_review(
             failures: Vec::new(),
             settled_ids: req.settled_ids,
             diff_files_count: 0,
-            diff_truncated: false,
+            diff_truncated: prepared.diff_truncated,
         });
     }
 
@@ -323,6 +342,7 @@ pub async fn run_review(
     }
 
     let mut join_set: JoinSet<SlotOutcome> = JoinSet::new();
+    let mut task_meta: HashMap<tokio::task::Id, (Facet, String)> = HashMap::new();
 
     for slot in prepared.plan.clone() {
         let sem = Arc::clone(&semaphore);
@@ -335,8 +355,10 @@ pub async fn run_review(
         let pr_title_ref = Arc::clone(&shared_pr_title);
         let pr_body_ref = Arc::clone(&shared_pr_body);
         let prog = progress.clone();
+        let meta_facet = slot.facet;
+        let meta_runner = slot.runner.id.clone();
 
-        join_set.spawn(async move {
+        let abort_handle = join_set.spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
                 return SlotOutcome {
                     facet: slot.facet,
@@ -388,6 +410,7 @@ pub async fn run_review(
                 result: outcome,
             }
         });
+        task_meta.insert(abort_handle.id(), (meta_facet, meta_runner));
     }
 
     let mut raw_findings: Vec<Finding> = Vec::new();
@@ -439,10 +462,25 @@ pub async fn run_review(
                 }
             },
             Err(join_err) => {
+                let (facet, runner_id) = task_meta
+                    .remove(&join_err.id())
+                    .unwrap_or_else(|| (Facet::Holistic, "internal".to_string()));
+                let err_msg = redact_secrets(&format!("worker task failed: {join_err}"));
+                emit(
+                    &progress,
+                    ProgressEvent::SlotFinished {
+                        facet,
+                        runner_id: runner_id.clone(),
+                        findings_count: 0,
+                        error: Some(err_msg.clone()),
+                        completed,
+                        total: total_slots,
+                    },
+                );
                 failures.push(TaskFailure {
-                    facet: Facet::Holistic,
-                    runner_id: "internal".to_string(),
-                    error: format!("worker task failed: {join_err}"),
+                    facet,
+                    runner_id,
+                    error: err_msg,
                 });
             }
         }
@@ -452,6 +490,12 @@ pub async fn run_review(
     attach_snippets(&mut findings, &prepared.diff_files);
     apply_settled(&mut findings, &req.settled_ids);
 
+    hint_answers.sort_by(|a, b| {
+        a.hint
+            .cmp(&b.hint)
+            .then_with(|| a.facet.cmp(&b.facet))
+            .then_with(|| a.runner_id.cmp(&b.runner_id))
+    });
     failures.sort_by(|a, b| {
         a.facet
             .cmp(&b.facet)
@@ -500,11 +544,17 @@ pub async fn chat_about_finding(
         .find(|f| f.id == finding_id)
         .ok_or_else(|| format!("finding '{finding_id}' not found in review '{}'", review.id))?;
 
-    let repo_dir = validate_repo_dir(&review.target.repo_dir)?;
-    let cfg = load_repo_config(&repo_dir).unwrap_or_default();
-    let runner = parse_runner_spec(runner_spec_raw, &cfg.custom_runners)?;
-    let context_docs = load_context_docs(&repo_dir, 8_000);
+    let repo_raw = review.target.repo_dir.clone();
+    let (repo_dir, cfg, context_docs) = tokio::task::spawn_blocking(move || {
+        let dir = validate_repo_dir(&repo_raw)?;
+        let cfg = load_repo_config(&dir).unwrap_or_default();
+        let docs = load_context_docs(&dir, 8_000);
+        Ok::<_, String>((dir, cfg, docs))
+    })
+    .await
+    .map_err(|e| format!("chat context loader task failed: {e}"))??;
 
+    let runner = parse_runner_spec(runner_spec_raw, &cfg.custom_runners)?;
     let (sys, user) = build_finding_chat_prompt(finding, history, trimmed_q, &context_docs);
     let reply = execute_prompt(
         &runner,

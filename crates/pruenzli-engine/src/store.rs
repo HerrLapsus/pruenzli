@@ -1,6 +1,8 @@
 //! Persistent review history, settled finding memory, last-opened repo, and per-finding chat
-//! persistence across application restarts (`REQ-AGT-03`) using atomic temp-file writes.
+//! persistence across application restarts (`REQ-AGT-03`) using atomic temp-file writes and
+//! serialized read-modify-write transactions.
 
+use crate::proc::strip_windows_verbatim_prefix;
 use pruenzli_core::codec::is_valid_settled_id;
 use pruenzli_core::review::{
     collect_settled_ids, evaluate_bar, ChatMessage, FindingStatus, ReviewResult,
@@ -8,16 +10,25 @@ use pruenzli_core::review::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 const SCHEMA_VERSION: u32 = 1;
 const MAX_REVIEWS_PER_REPO: usize = 20;
 const MAX_SETTLED_PER_REPO: usize = 500;
+const MAX_CHAT_THREADS_PER_REPO: usize = 100;
 const MAX_CHAT_TURNS_PER_FINDING: usize = 40;
+/// Maximum persisted `state.json` size read into memory (32 MB).
+const MAX_STATE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn store_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 /// Per-repository persisted memory (`REQ-AGT-03`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -76,34 +87,90 @@ impl StateStore {
         &self.state_path
     }
 
-    /// Load state from disk, returning empty defaults if the file does not yet exist.
+    /// Load state from disk with a 32 MB size cap, returning empty defaults only if the file
+    /// does not exist yet. Never silently wipes state on transient I/O errors.
     pub fn load(&self) -> Result<PersistedState, String> {
-        if !self.state_path.exists() {
-            return Ok(PersistedState::default());
+        let _guard = store_lock()
+            .lock()
+            .map_err(|_| "state store mutex poisoned".to_string())?;
+        self.load_unlocked()
+    }
+
+    fn load_unlocked(&self) -> Result<PersistedState, String> {
+        let file = match fs::File::open(&self.state_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PersistedState::default());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed opening state file '{}': {e}",
+                    self.state_path.display()
+                ));
+            }
+        };
+
+        let mut raw_bytes = Vec::new();
+        file.take(MAX_STATE_FILE_BYTES + 1)
+            .read_to_end(&mut raw_bytes)
+            .map_err(|e| {
+                format!(
+                    "failed reading state file '{}': {e}",
+                    self.state_path.display()
+                )
+            })?;
+        if raw_bytes.len() as u64 > MAX_STATE_FILE_BYTES {
+            return Err(format!(
+                "state file '{}' exceeds 32 MB safety limit",
+                self.state_path.display()
+            ));
         }
-        let raw = fs::read_to_string(&self.state_path).map_err(|e| {
+
+        let raw = String::from_utf8(raw_bytes).map_err(|e| {
             format!(
-                "failed reading state file '{}': {e}",
+                "state file '{}' is not valid UTF-8: {e}",
                 self.state_path.display()
             )
         })?;
         let mut parsed: PersistedState = serde_json::from_str(&raw)
             .map_err(|e| format!("corrupt state file '{}': {e}", self.state_path.display()))?;
-        // Sanitize loaded settled IDs defensively.
+
+        if parsed.schema_version == 0 || parsed.schema_version > SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported state schema_version {} in '{}' (expected <= {SCHEMA_VERSION})",
+                parsed.schema_version,
+                self.state_path.display()
+            ));
+        }
+
         for mem in parsed.repos.values_mut() {
             mem.settled_ids.retain(|id| is_valid_settled_id(id));
         }
         Ok(parsed)
     }
 
-    /// Atomically persist `state` via sibling temp file + `sync_all()` + rename.
+    /// Atomically persist `state` via sibling temp file + `sync_all()` + direct `fs::rename`
+    /// (which is atomic on both POSIX and Windows via `ReplaceIfExists`).
     pub fn save(&self, state: &PersistedState) -> Result<(), String> {
+        let _guard = store_lock()
+            .lock()
+            .map_err(|_| "state store mutex poisoned".to_string())?;
+        self.save_unlocked(state)
+    }
+
+    fn save_unlocked(&self, state: &PersistedState) -> Result<(), String> {
         let parent = self
             .state_path
             .parent()
             .ok_or_else(|| "state path has no parent directory".to_string())?;
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed creating state dir '{}': {e}", parent.display()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
 
         let serialized = serde_json::to_string_pretty(state)
             .map_err(|e| format!("failed serializing state: {e}"))?;
@@ -131,29 +198,58 @@ impl StateStore {
             return Err(format!("failed writing temp state file: {err}"));
         }
 
-        // On Windows, `fs::rename` fails if the destination exists; remove destination right before rename.
-        #[cfg(windows)]
-        {
-            if self.state_path.exists() {
-                let _ = fs::remove_file(&self.state_path);
+        // Direct atomic rename (with bounded retry on Windows transient AV/sharing locks).
+        let mut last_err = None;
+        for attempt in 0..4u32 {
+            match fs::rename(&tmp_path, &self.state_path) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if cfg!(windows)
+                        && err.kind() == std::io::ErrorKind::PermissionDenied
+                        && attempt < 3 =>
+                {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        25 * u64::from(attempt + 1),
+                    ));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
             }
         }
 
-        if let Err(err) = fs::rename(&tmp_path, &self.state_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "failed atomically replacing '{}': {err}",
-                self.state_path.display()
-            ));
-        }
-        Ok(())
+        let _ = fs::remove_file(&tmp_path);
+        Err(format!(
+            "failed atomically replacing '{}': {}",
+            self.state_path.display(),
+            last_err.map_or_else(|| "unknown error".to_string(), |e| e.to_string())
+        ))
     }
 
-    /// Normalize repository key consistently across invocations.
+    fn mutate<T, F>(&self, op: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut PersistedState) -> T,
+    {
+        let _guard = store_lock()
+            .lock()
+            .map_err(|_| "state store mutex poisoned".to_string())?;
+        let mut state = self.load_unlocked()?;
+        let output = op(&mut state);
+        self.save_unlocked(&state)?;
+        Ok(output)
+    }
+
+    /// Normalize repository key consistently across invocations (stripping Windows `\\?\`).
     pub fn repo_key(repo_dir: &str) -> String {
         let trimmed = repo_dir.trim();
         fs::canonicalize(trimmed)
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| {
+                strip_windows_verbatim_prefix(&p)
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .unwrap_or_else(|_| trimmed.to_string())
     }
 
@@ -169,50 +265,47 @@ impl StateStore {
     /// Clear persisted settled finding IDs for a repository.
     pub fn clear_settled_for(&self, repo_dir: &str) -> Result<usize, String> {
         let key = Self::repo_key(repo_dir);
-        let mut state = self.load().unwrap_or_default();
-        let removed = state
-            .repos
-            .get_mut(&key)
-            .map(|m| {
-                let n = m.settled_ids.len();
-                m.settled_ids.clear();
-                n
-            })
-            .unwrap_or(0);
-        self.save(&state)?;
-        Ok(removed)
+        self.mutate(|state| {
+            state
+                .repos
+                .get_mut(&key)
+                .map(|m| {
+                    let n = m.settled_ids.len();
+                    m.settled_ids.clear();
+                    n
+                })
+                .unwrap_or(0)
+        })
     }
 
     /// Remember the most recently opened repository path.
     pub fn set_last_repo(&self, repo_dir: &str) -> Result<(), String> {
         let key = Self::repo_key(repo_dir);
-        let mut state = self.load().unwrap_or_default();
-        state.last_repo_dir = Some(key);
-        self.save(&state)
+        self.mutate(|state| {
+            state.last_repo_dir = Some(key);
+        })
     }
 
     /// Record a completed review into bounded history and sync settled finding IDs.
     pub fn record_review(&self, review: &ReviewResult) -> Result<(), String> {
         let key = Self::repo_key(&review.target.repo_dir);
-        let mut state = self.load().unwrap_or_default();
-        state.last_repo_dir = Some(key.clone());
+        self.mutate(|state| {
+            state.last_repo_dir = Some(key.clone());
+            let mem = state.repos.entry(key).or_default();
+            let merged_settled = collect_settled_ids(&review.findings, &mem.settled_ids);
+            mem.settled_ids = merged_settled
+                .into_iter()
+                .filter(|id| is_valid_settled_id(id))
+                .take(MAX_SETTLED_PER_REPO)
+                .collect();
 
-        let mem = state.repos.entry(key).or_default();
-        let merged_settled = collect_settled_ids(&review.findings, &mem.settled_ids);
-        mem.settled_ids = merged_settled
-            .into_iter()
-            .filter(|id| is_valid_settled_id(id))
-            .take(MAX_SETTLED_PER_REPO)
-            .collect();
-
-        mem.reviews.retain(|r| r.id != review.id);
-        mem.reviews.insert(0, review.clone());
-        mem.reviews.truncate(MAX_REVIEWS_PER_REPO);
-
-        self.save(&state)
+            mem.reviews.retain(|r| r.id != review.id);
+            mem.reviews.insert(0, review.clone());
+            mem.reviews.truncate(MAX_REVIEWS_PER_REPO);
+        })
     }
 
-    /// Update a finding's triage status in persisted state and recompute the review verdict & settled IDs.
+    /// Update a finding's triage status in persisted state and recompute verdict & settled IDs.
     pub fn set_finding_status(
         &self,
         repo_dir: &str,
@@ -221,39 +314,38 @@ impl StateStore {
         status: FindingStatus,
     ) -> Result<Option<ReviewResult>, String> {
         let key = Self::repo_key(repo_dir);
-        let mut state = self.load().unwrap_or_default();
-        let mem = state.repos.entry(key).or_default();
+        self.mutate(|state| {
+            let mem = state.repos.entry(key).or_default();
 
-        let mut updated_review = None;
-        if let Some(review) = mem.reviews.iter_mut().find(|r| r.id == review_id) {
-            if let Some(finding) = review.findings.iter_mut().find(|f| f.id == finding_id) {
-                finding.status = status;
+            let mut updated_review = None;
+            if let Some(review) = mem.reviews.iter_mut().find(|r| r.id == review_id) {
+                if let Some(finding) = review.findings.iter_mut().find(|f| f.id == finding_id) {
+                    finding.status = status;
+                }
+                review.settled_ids = collect_settled_ids(&review.findings, &mem.settled_ids);
+                review.verdict = evaluate_bar(
+                    review.bar,
+                    &review.findings,
+                    &review.failures,
+                    review.execution_plan.len(),
+                );
+                updated_review = Some(review.clone());
             }
-            review.settled_ids = collect_settled_ids(&review.findings, &mem.settled_ids);
-            review.verdict = evaluate_bar(
-                review.bar,
-                &review.findings,
-                &review.failures,
-                review.execution_plan.len(),
-            );
-            updated_review = Some(review.clone());
-        }
 
-        let mut settled_set: BTreeSet<String> = mem.settled_ids.iter().cloned().collect();
-        if status.is_settled() {
-            if is_valid_settled_id(finding_id) {
-                settled_set.insert(finding_id.to_string());
+            let mut settled_set: BTreeSet<String> = mem.settled_ids.iter().cloned().collect();
+            if status.is_settled() {
+                if is_valid_settled_id(finding_id) {
+                    settled_set.insert(finding_id.to_string());
+                }
+            } else {
+                settled_set.remove(finding_id);
             }
-        } else {
-            settled_set.remove(finding_id);
-        }
-        mem.settled_ids = settled_set.into_iter().take(MAX_SETTLED_PER_REPO).collect();
-
-        self.save(&state)?;
-        Ok(updated_review)
+            mem.settled_ids = settled_set.into_iter().take(MAX_SETTLED_PER_REPO).collect();
+            updated_review
+        })
     }
 
-    /// Append user/assistant chat messages for a finding (bounded per finding).
+    /// Append user/assistant chat messages for a finding (bounded per finding and per repo).
     pub fn append_chat(
         &self,
         repo_dir: &str,
@@ -261,17 +353,32 @@ impl StateStore {
         messages: &[ChatMessage],
     ) -> Result<Vec<ChatMessage>, String> {
         let key = Self::repo_key(repo_dir);
-        let mut state = self.load().unwrap_or_default();
-        let mem = state.repos.entry(key).or_default();
-        let entry = mem.finding_chats.entry(finding_id.to_string()).or_default();
-        entry.extend(messages.iter().cloned());
-        if entry.len() > MAX_CHAT_TURNS_PER_FINDING {
-            let drain_count = entry.len() - MAX_CHAT_TURNS_PER_FINDING;
-            entry.drain(..drain_count);
-        }
-        let cloned = entry.clone();
-        self.save(&state)?;
-        Ok(cloned)
+        self.mutate(|state| {
+            let mem = state.repos.entry(key).or_default();
+            let entry = mem.finding_chats.entry(finding_id.to_string()).or_default();
+            entry.extend(messages.iter().cloned());
+            if entry.len() > MAX_CHAT_TURNS_PER_FINDING {
+                let drain_count = entry.len() - MAX_CHAT_TURNS_PER_FINDING;
+                entry.drain(..drain_count);
+            }
+            let cloned = entry.clone();
+
+            // Evict oldest keys if total chat threads exceed cap.
+            while mem.finding_chats.len() > MAX_CHAT_THREADS_PER_REPO {
+                let evict_key = mem
+                    .finding_chats
+                    .keys()
+                    .find(|k| k.as_str() != finding_id)
+                    .cloned();
+                match evict_key {
+                    Some(k) => {
+                        mem.finding_chats.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+            cloned
+        })
     }
 }
 
@@ -332,7 +439,7 @@ mod tests {
     };
 
     #[test]
-    fn persists_reviews_settled_ids_and_chat_across_reloads() {
+    fn persists_reviews_settled_ids_and_propagates_corrupt_state_error() {
         let tmp = std::env::temp_dir().join(format!(
             "pruenzli-store-test-{}-{}",
             std::process::id(),
@@ -399,12 +506,15 @@ mod tests {
             .expect("review");
         assert_eq!(updated.verdict.kind, VerdictKind::Ready);
 
-        // Reload from fresh StateStore instance
         let reloaded = StateStore::open_in_dir(&tmp);
         assert_eq!(
             reloaded.settled_ids_for("/tmp/demo"),
             vec!["f-0123456789abcdef".to_string()]
         );
+
+        // Corrupt state must return Err rather than silently wiping persisted data
+        fs::write(store.path(), "{not valid json").unwrap();
+        assert!(store.set_last_repo("/tmp/other").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
