@@ -27,7 +27,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux GUI system libraries
         if: matrix.os == 'ubuntu-latest'
@@ -57,8 +57,13 @@ jobs:
       - name: Unit & integration tests
         run: cargo test --workspace
 
-      - name: CLI smoke test
-        run: cargo run -p pruenzli-cli -- --help
+      - name: CLI smoke & dogfood dry-run
+        shell: bash
+        run: |
+          cargo run -p pruenzli-cli -- --help
+          cargo run -p pruenzli-cli -- --version
+          cargo run -p pruenzli-cli -- runners --repo . --json
+          cargo run -p pruenzli-cli -- review --repo . --base HEAD --no-persist --dry-run
 
       - name: TUI smoke test
         run: cargo run -p pruenzli-tui -- --help
@@ -67,7 +72,7 @@ jobs:
     name: Cargo Deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Run cargo-deny
         uses: EmbarkStudios/cargo-deny-action@v2
@@ -79,7 +84,7 @@ jobs:
     name: Dev Container Image
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: docker/setup-buildx-action@v4
 
