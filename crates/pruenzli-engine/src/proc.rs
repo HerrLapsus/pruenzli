@@ -105,10 +105,6 @@ impl<T> AbortOnDrop<T> {
     fn new(handle: tokio::task::JoinHandle<T>) -> Self {
         Self(Some(handle))
     }
-
-    fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
-        self.0.take()
-    }
 }
 
 impl<T> Drop for AbortOnDrop<T> {
@@ -193,7 +189,7 @@ pub async fn run_command_argv(
         .take()
         .ok_or_else(|| format!("failed to capture stderr for '{program}'"))?;
 
-    let (overflow_tx, mut overflow_rx) = oneshot::channel::<()>();
+    let (overflow_tx, overflow_rx) = oneshot::channel::<()>();
     let max_out = opts.max_stdout_bytes;
     let keep_prefix = opts.keep_prefix_on_overflow;
 
@@ -210,7 +206,14 @@ pub async fn run_command_argv(
         None,
     )));
 
-    // Wait for child exit, strict overflow signal, or overall timeout.
+    let overflow_fut = async move {
+        if overflow_rx.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(overflow_fut);
+
+    // Wait for child exit, explicit overflow signal (`Ok(())`), or overall timeout.
     let status = tokio::select! {
         res = child.wait() => match res {
             Ok(s) => s,
@@ -222,7 +225,7 @@ pub async fn run_command_argv(
                 ));
             }
         },
-        _ = &mut overflow_rx, if !keep_prefix => {
+        _ = &mut overflow_fut, if !keep_prefix => {
             terminate_process_tree(child_pid, &mut child).await;
             return Err(format!(
                 "command '{program}' stdout exceeded {} byte limit",
@@ -238,27 +241,37 @@ pub async fn run_command_argv(
         }
     };
 
-    // Drain pipes within the remaining overall deadline (capped by PIPE_DRAIN_GRACE so
-    // grandchildren that inherited stdio FDs cannot hang the caller indefinitely).
-    let remaining = deadline
+    // Drain pipes within a single shared post-exit deadline while keeping `AbortOnDrop` armed
+    // so timeout or future cancellation always aborts spawned pipe tasks.
+    let drain_budget = deadline
         .saturating_duration_since(Instant::now())
         .min(PIPE_DRAIN_GRACE);
+    let drain_deadline = tokio::time::Instant::from_std(Instant::now() + drain_budget);
 
-    if let Some(mut guard) = stdin_guard.take() {
-        if let Some(handle) = guard.take() {
-            let _ = tokio::time::timeout(remaining, handle).await;
+    let drain_res = tokio::time::timeout_at(drain_deadline, async {
+        if let Some(guard) = stdin_guard.as_mut() {
+            if let Some(handle) = guard.0.as_mut() {
+                let _ = handle.await;
+                guard.0 = None;
+            }
         }
-    }
-
-    let stdout_handle = stdout_guard
-        .take()
-        .ok_or_else(|| "missing stdout reader handle".to_string())?;
-    let stderr_handle = stderr_guard
-        .take()
-        .ok_or_else(|| "missing stderr reader handle".to_string())?;
-
-    let drain_res = tokio::time::timeout(remaining, async {
-        tokio::join!(stdout_handle, stderr_handle)
+        let stdout_res = match stdout_guard.0.as_mut() {
+            Some(handle) => {
+                let r = handle.await;
+                stdout_guard.0 = None;
+                r
+            }
+            None => unreachable!(),
+        };
+        let stderr_res = match stderr_guard.0.as_mut() {
+            Some(handle) => {
+                let r = handle.await;
+                stderr_guard.0 = None;
+                r
+            }
+            None => unreachable!(),
+        };
+        (stdout_res, stderr_res)
     })
     .await;
 
@@ -296,16 +309,21 @@ pub async fn run_command_argv(
     })
 }
 
-/// Convert bounded bytes to UTF-8, trimming up to 3 trailing incomplete UTF-8 continuation bytes
+/// Convert bounded bytes to UTF-8, trimming an incomplete trailing multi-byte UTF-8 sequence
 /// when truncated so we never introduce spurious trailing `U+FFFD` replacement characters.
 fn bytes_to_utf8_trimmed(bytes: &[u8], truncated: bool) -> String {
     let mut slice = bytes;
     if truncated && !slice.is_empty() {
-        let check_from = slice.len().saturating_sub(4);
-        if let Err(err) = std::str::from_utf8(&slice[check_from..]) {
+        // Walk backwards past up to 3 UTF-8 continuation bytes (`10xxxxxx`) to locate the start
+        // of the final UTF-8 scalar, then drop it if incomplete.
+        let mut start = slice.len() - 1;
+        let min_start = slice.len().saturating_sub(4);
+        while start > min_start && (slice[start] & 0xC0) == 0x80 {
+            start -= 1;
+        }
+        if let Err(err) = std::str::from_utf8(&slice[start..]) {
             if err.error_len().is_none() {
-                // Incomplete multi-byte UTF-8 sequence at the end.
-                slice = &slice[..check_from + err.valid_up_to()];
+                slice = &slice[..start];
             }
         }
     }
@@ -663,14 +681,46 @@ mod tests {
 
     #[test]
     fn bytes_to_utf8_trimmed_drops_incomplete_trailing_sequence() {
-        // 'é' is [0xC3, 0xA9]; cutting after 0xC3 leaves an incomplete trailing byte.
         let bytes = [b'h', 0xC3];
         assert_eq!(bytes_to_utf8_trimmed(&bytes, true), "h");
+
+        // Two 4-byte emojis cut at byte 7 (mid-second emoji) must preserve the first emoji cleanly.
+        let two_emojis = "😀😀".as_bytes();
+        assert_eq!(bytes_to_utf8_trimmed(&two_emojis[..7], true), "😀");
     }
 
     #[tokio::test]
-    async fn run_command_argv_rejects_nul_bytes() {
+    async fn run_command_argv_rejects_nul_bytes_and_handles_normal_eof_and_overflow() {
         let res = run_command_argv("git", &["--version\0".into()], ProcOptions::default()).await;
         assert!(res.is_err());
+
+        // Normal EOF with `keep_prefix_on_overflow: false` must NOT misreport overflow.
+        let ok = run_command_argv(
+            "git",
+            &["--version".into()],
+            ProcOptions {
+                max_stdout_bytes: 4096,
+                keep_prefix_on_overflow: false,
+                ..ProcOptions::default()
+            },
+        )
+        .await
+        .expect("git --version should succeed");
+        assert_eq!(ok.exit_code, 0);
+        assert!(ok.stdout.to_ascii_lowercase().contains("git version"));
+
+        // Deliberate tiny limit with `keep_prefix_on_overflow: false` must return overflow error.
+        let over = run_command_argv(
+            "git",
+            &["--version".into()],
+            ProcOptions {
+                max_stdout_bytes: 3,
+                keep_prefix_on_overflow: false,
+                ..ProcOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(over.contains("exceeded 3 byte limit"));
     }
 }

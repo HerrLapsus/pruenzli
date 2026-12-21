@@ -482,7 +482,7 @@ async fn read_response_text_bounded(
     label: &str,
 ) -> Result<String, String> {
     if let Some(len) = resp.content_length() {
-        if len as usize > max_bytes {
+        if len > max_bytes as u64 {
             return Err(format!(
                 "{label} response Content-Length ({len} bytes) exceeds {max_bytes} byte limit"
             ));
