@@ -593,24 +593,44 @@ pub fn stable_finding_id(
     format!("f-{hash:016x}")
 }
 
-/// Normalize a relative repository path (`\` -> `/`, strip leading `./`, `a/`, `b/`).
+/// Normalize a relative repository path (`\` -> `/`, strip leading `./` and `/`).
+/// Rejects control characters, Windows drive prefixes (`C:...`), and `..` traversal components
+/// by returning an empty string so callers drop unsafe paths.
+///
+/// NOTE: Does NOT strip `a/` or `b/` (git synthetic diff prefixes are stripped once in `diff.rs`).
 pub fn normalize_rel_path(path: &str) -> String {
-    let replaced = path.trim().replace('\\', "/");
-    let stripped = replaced
-        .trim_start_matches("./")
-        .trim_start_matches("a/")
-        .trim_start_matches("b/")
-        .trim_start_matches('/');
-    stripped.to_string()
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return String::new();
+    }
+    let replaced = trimmed.replace('\\', "/");
+    let bytes = replaced.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return String::new();
+    }
+
+    let mut clean_segments = Vec::new();
+    for seg in replaced.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return String::new();
+        }
+        clean_segments.push(seg);
+    }
+    clean_segments.join("/")
 }
 
-/// Extract normalized lowercase alphanumeric tokens for fuzzy title matching.
+/// Extract normalized lowercase Unicode alphanumeric tokens for fuzzy title matching.
 pub fn normalize_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            current.push(ch.to_ascii_lowercase());
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                current.push(lc);
+            }
         } else if !current.is_empty() {
             out.push(std::mem::take(&mut current));
         }
@@ -621,62 +641,119 @@ pub fn normalize_tokens(text: &str) -> Vec<String> {
     out
 }
 
-fn jaccard_similarity(a: &[String], b: &[String]) -> f32 {
-    if a.is_empty() && b.is_empty() {
-        return 1.0;
+fn sorted_unique_tokens(tokens: &[String]) -> Vec<String> {
+    let mut unique = tokens.to_vec();
+    unique.sort();
+    unique.dedup();
+    unique
+}
+
+/// Zero-allocation two-pointer Jaccard similarity over pre-sorted, deduplicated token slices.
+fn jaccard_sorted(a: &[String], b: &[String]) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
     }
-    let set_a: BTreeSet<&str> = a.iter().map(String::as_str).collect();
-    let set_b: BTreeSet<&str> = b.iter().map(String::as_str).collect();
-    let intersection = set_a.intersection(&set_b).count();
-    let union = set_a.union(&set_b).count();
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    let union = a.len() + b.len() - inter;
     if union == 0 {
         0.0
     } else {
-        intersection as f32 / union as f32
+        inter as f32 / union as f32
     }
 }
 
 struct FindingCluster {
     finding: Finding,
-    tokens: Vec<String>,
+    sorted_tokens: Vec<String>,
+    max_line: Option<usize>,
 }
 
-/// Merge duplicate / corroborating findings in $O(k \log k)$ average time by bucketing on
-/// `(facet, normalized_path)` and matching nearby line numbers (within 8 lines) with either
-/// same-line proximity or >= 0.45 Jaccard title similarity.
-pub fn merge_findings(raw: Vec<Finding>) -> Vec<Finding> {
-    let mut buckets: BTreeMap<(Facet, String), Vec<FindingCluster>> = BTreeMap::new();
-
-    for mut incoming in raw {
-        incoming.path = incoming
+/// Merge duplicate / corroborating findings deterministically (order-independent) in $O(k \log k)$
+/// time by normalizing paths, pre-sorting inputs canonically, bucketing on `(facet, path)`, and
+/// scanning only the nearby `<= 8` line window with zero-allocation sorted-token Jaccard matching.
+pub fn merge_findings(mut raw: Vec<Finding>) -> Vec<Finding> {
+    for f in &mut raw {
+        f.path = f
             .path
             .as_deref()
             .map(normalize_rel_path)
             .filter(|p| !p.is_empty());
+    }
+
+    // Deterministic pre-sort so concurrent runner completion order never alters Finding.id or title.
+    raw.sort_by(|a, b| {
+        let a_norm = normalize_tokens(&a.title).join(" ");
+        let b_norm = normalize_tokens(&b.title).join(" ");
+        let a_runner = a
+            .sources
+            .first()
+            .map(|s| s.runner_id.as_str())
+            .unwrap_or("");
+        let b_runner = b
+            .sources
+            .first()
+            .map(|s| s.runner_id.as_str())
+            .unwrap_or("");
+        a.facet
+            .cmp(&b.facet)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a_norm.cmp(&b_norm))
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a_runner.cmp(b_runner))
+    });
+
+    let mut buckets: BTreeMap<(Facet, String), Vec<FindingCluster>> = BTreeMap::new();
+
+    for incoming in raw {
         let path_key = incoming.path.clone().unwrap_or_default();
-        let tokens = normalize_tokens(&incoming.title);
+        let raw_tokens = normalize_tokens(&incoming.title);
+        let sorted_tokens = sorted_unique_tokens(&raw_tokens);
         let group = buckets.entry((incoming.facet, path_key)).or_default();
 
-        let matched_idx = group.iter().position(|cluster| {
+        // Scan backwards through the line-sorted bucket; stop early once outside the 8-line window.
+        let mut matched_idx = None;
+        for (idx, cluster) in group.iter().enumerate().rev() {
             let existing = &cluster.finding;
-            let lines_close = match (existing.line, incoming.line) {
-                (Some(a), Some(b)) => a.abs_diff(b) <= 8,
-                (None, None) => true,
-                _ => false,
-            };
-            if !lines_close {
-                return false;
+            match (cluster.max_line, incoming.line) {
+                (Some(ex_line), Some(in_line)) => {
+                    if in_line.saturating_sub(ex_line) > 8 {
+                        break;
+                    }
+                }
+                (None, None) => {}
+                _ => continue,
             }
-            let sim = jaccard_similarity(&cluster.tokens, &tokens);
-            sim >= 0.45
+
+            let sim = jaccard_sorted(&cluster.sorted_tokens, &sorted_tokens);
+            let exact_nonempty_title =
+                !incoming.title.trim().is_empty() && existing.title.trim() == incoming.title.trim();
+            if exact_nonempty_title
+                || sim >= 0.45
                 || (existing.line.is_some()
                     && existing.line == incoming.line
                     && existing.path.is_some()
                     && sim >= 0.25)
-        });
+            {
+                matched_idx = Some(idx);
+                break;
+            }
+        }
 
         if let Some(idx) = matched_idx {
-            let existing = &mut group[idx].finding;
+            let cluster = &mut group[idx];
+            let existing = &mut cluster.finding;
             existing.severity = Severity::max_severity(existing.severity, incoming.severity);
             existing.impact = RiskLevel::max_level(existing.impact, incoming.impact);
             existing.likelihood = RiskLevel::max_level(existing.likelihood, incoming.likelihood);
@@ -696,6 +773,7 @@ pub fn merge_findings(raw: Vec<Finding>) -> Vec<Finding> {
             }
             if let (Some(a), Some(b)) = (existing.line, incoming.line) {
                 existing.line = Some(a.min(b));
+                cluster.max_line = Some(cluster.max_line.map_or(b, |m| m.max(b)));
             }
             if let (Some(a), Some(b)) = (existing.end_line, incoming.end_line) {
                 existing.end_line = Some(a.max(b));
@@ -713,9 +791,11 @@ pub fn merge_findings(raw: Vec<Finding>) -> Vec<Finding> {
                 }
             }
         } else {
+            let max_line = incoming.line;
             group.push(FindingCluster {
                 finding: incoming,
-                tokens,
+                sorted_tokens,
+                max_line,
             });
         }
     }
@@ -792,10 +872,10 @@ pub fn evaluate_bar(
         .filter(|f| !f.status.is_settled() && bar.blocks_severity(f.severity))
         .count();
 
-    if total_tasks > 0 && failed_tasks >= total_tasks {
+    if failed_tasks > 0 && failed_tasks >= total_tasks {
         return BarVerdict {
             kind: VerdictKind::Blocked,
-            reason: format!("All {total_tasks} review task(s) failed; review cannot be trusted."),
+            reason: format!("All {failed_tasks} review task(s) failed; review cannot be trusted."),
             blocking_count,
             failed_tasks,
         };
@@ -955,8 +1035,91 @@ mod tests {
 
     #[test]
     fn stable_finding_id_is_deterministic_across_path_separators() {
-        let id1 = stable_finding_id(Facet::Security, Some("a/src/foo.rs"), Some(17), "SQL bug!");
+        let id1 = stable_finding_id(Facet::Security, Some("./src/foo.rs"), Some(17), "SQL bug!");
         let id2 = stable_finding_id(Facet::Security, Some(".\\src\\foo.rs"), Some(18), "sql bug");
         assert_eq!(id1, id2);
+    }
+
+    #[test]
+    fn merge_findings_is_order_independent_and_preserves_non_ascii_distinction() {
+        let a = sample_finding(
+            Facet::Security,
+            Severity::Medium,
+            "src/auth.rs",
+            42,
+            "Unvalidated redirect target in login handler",
+            "claude",
+        );
+        let b = sample_finding(
+            Facet::Security,
+            Severity::High,
+            "src/auth.rs",
+            44,
+            "Unvalidated redirect target in login",
+            "codex",
+        );
+        let merged_ab = merge_findings(vec![a.clone(), b.clone()]);
+        let merged_ba = merge_findings(vec![b, a]);
+        assert_eq!(merged_ab.len(), 1);
+        assert_eq!(merged_ba.len(), 1);
+        assert_eq!(merged_ab[0].id, merged_ba[0].id);
+        assert_eq!(merged_ab[0].title, merged_ba[0].title);
+
+        let jp1 = sample_finding(
+            Facet::Correctness,
+            Severity::Medium,
+            "src/a.rs",
+            10,
+            "配列境界エラー",
+            "claude",
+        );
+        let jp2 = sample_finding(
+            Facet::Correctness,
+            Severity::Medium,
+            "src/a.rs",
+            12,
+            "暗号鍵の漏洩",
+            "codex",
+        );
+        let merged_jp = merge_findings(vec![jp1, jp2]);
+        assert_eq!(merged_jp.len(), 2);
+    }
+
+    #[test]
+    fn normalize_rel_path_rejects_traversal_and_preserves_a_dir() {
+        assert_eq!(normalize_rel_path("a/src/lib.rs"), "a/src/lib.rs");
+        assert_eq!(normalize_rel_path("../../etc/passwd"), "");
+        assert_eq!(normalize_rel_path("C:\\Windows\\System32"), "");
+        assert_eq!(normalize_rel_path("src/foo\nbar.rs"), "");
+    }
+
+    #[test]
+    fn evaluate_bar_blocks_when_all_tasks_fail_and_collect_settled_reopens() {
+        let mut f = sample_finding(
+            Facet::Security,
+            Severity::High,
+            "src/x.rs",
+            5,
+            "Bug",
+            "claude",
+        );
+        f.status = FindingStatus::Accepted;
+        let v = evaluate_bar(QualityBar::Standard, std::slice::from_ref(&f), &[], 1);
+        assert_eq!(v.kind, VerdictKind::NotReady);
+
+        let blocked = evaluate_bar(
+            QualityBar::Lenient,
+            &[],
+            &[TaskFailure {
+                facet: Facet::Security,
+                runner_id: "claude".into(),
+                error: "boom".into(),
+            }],
+            0,
+        );
+        assert_eq!(blocked.kind, VerdictKind::Blocked);
+
+        let settled = collect_settled_ids(&[f.clone()], &[f.id.clone(), "f-old".into()]);
+        assert_eq!(settled, vec!["f-old".to_string()]);
     }
 }

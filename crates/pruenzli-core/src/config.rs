@@ -27,13 +27,42 @@ pub struct CustomRunnerConfig {
     pub timeout_secs: Option<u64>,
 }
 
+/// Validate a model identifier against CLI option injection and URL path/query traversal.
+pub fn validate_model_name(model: &str) -> Result<(), String> {
+    if model.is_empty() || model.len() > 128 {
+        return Err(format!(
+            "invalid model name '{model}' (must be 1..=128 bytes)"
+        ));
+    }
+    if model.starts_with('-') || model.starts_with('.') || model.contains("..") {
+        return Err(format!(
+            "invalid model name '{model}' (cannot start with '-' or '.' or contain '..')"
+        ));
+    }
+    if !model
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | ':' | '@' | '-'))
+    {
+        return Err(format!(
+            "invalid model name '{model}' (only [A-Za-z0-9._/:@-] allowed)"
+        ));
+    }
+    Ok(())
+}
+
 impl CustomRunnerConfig {
-    /// Validate that a custom runner definition is safe and well-formed.
+    /// Validate that a custom runner definition is safe and well-formed (`INV-06`, zero shell).
     pub fn validate(&self) -> Result<(), String> {
-        let name = self.name.trim();
-        if name.is_empty() {
-            return Err("custom runner name cannot be empty".to_string());
+        if self.name.is_empty()
+            || self.name != self.name.trim()
+            || self.name.chars().any(char::is_control)
+        {
+            return Err(
+                "custom runner name cannot be empty, untrimmed, or contain control characters"
+                    .to_string(),
+            );
         }
+        let name = self.name.as_str();
         if !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -44,18 +73,94 @@ impl CustomRunnerConfig {
         }
         if matches!(
             name.to_ascii_lowercase().as_str(),
-            "claude" | "codex" | "gemini-cli" | "anthropic" | "openai" | "gemini" | "openai-compat"
+            "claude"
+                | "claude-code"
+                | "codex"
+                | "gemini-cli"
+                | "geminicli"
+                | "anthropic"
+                | "openai"
+                | "gemini"
+                | "gemini-api"
+                | "openai-compat"
+                | "compat"
+                | "custom"
+                | "custom-cli"
         ) {
             return Err(format!(
-                "custom runner name '{name}' collides with a built-in runner"
+                "custom runner name '{name}' collides with a built-in runner or reserved alias"
             ));
         }
-        let cmd = self.command.trim();
-        if cmd.is_empty() || cmd.contains('\0') || cmd.contains('\n') || cmd.contains('\r') {
+
+        if self.command.is_empty()
+            || self.command != self.command.trim()
+            || self.command.chars().any(char::is_control)
+        {
             return Err(format!(
-                "custom runner '{name}' has an invalid command executable"
+                "custom runner '{name}' has an empty, untrimmed, or control-character command"
             ));
         }
+        let cmd = self.command.as_str();
+        if cmd.starts_with('-') {
+            return Err(format!(
+                "custom runner '{name}' command cannot start with '-'"
+            ));
+        }
+        if cmd.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err(format!(
+                "custom runner '{name}' command cannot contain '..' traversal segments"
+            ));
+        }
+        let has_sep = cmd.contains('/') || cmd.contains('\\');
+        if has_sep && !is_absolute_executable_path(cmd) {
+            return Err(format!(
+                "custom runner '{name}' command must be a bare executable name or an absolute path (relative paths are disallowed)"
+            ));
+        }
+
+        let basename_lower = cmd
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(cmd)
+            .to_ascii_lowercase();
+        let blocked_script_ext = [
+            ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".com",
+            ".pif",
+        ];
+        if blocked_script_ext
+            .iter()
+            .any(|ext| basename_lower.ends_with(ext))
+        {
+            return Err(format!(
+                "custom runner '{name}' cannot invoke script/batch executable '{basename_lower}'"
+            ));
+        }
+        let stem = basename_lower
+            .strip_suffix(".exe")
+            .unwrap_or(basename_lower.as_str());
+        if matches!(
+            stem,
+            "sh" | "bash"
+                | "zsh"
+                | "dash"
+                | "ash"
+                | "ksh"
+                | "csh"
+                | "tcsh"
+                | "fish"
+                | "cmd"
+                | "powershell"
+                | "pwsh"
+                | "wsl"
+                | "cscript"
+                | "wscript"
+                | "mshta"
+        ) {
+            return Err(format!(
+                "custom runner '{name}' cannot invoke a shell interpreter ('{stem}')"
+            ));
+        }
+
         for arg in &self.args {
             if arg.contains('\0') {
                 return Err(format!(
@@ -70,8 +175,29 @@ impl CustomRunnerConfig {
                 "custom runner '{name}' uses prompt_mode 'arg-placeholder' but no arg contains '{{prompt}}'"
             ));
         }
+        if let Some(model) = &self.model {
+            validate_model_name(model)?;
+        }
+        if let Some(timeout) = self.timeout_secs {
+            if !(1..=3600).contains(&timeout) {
+                return Err(format!(
+                    "custom runner '{name}' timeout_secs must be between 1 and 3600 (got {timeout})"
+                ));
+            }
+        }
         Ok(())
     }
+}
+
+fn is_absolute_executable_path(path: &str) -> bool {
+    if path.starts_with('/') {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
 /// Parsed `.pruenzli.yml` repository configuration.
@@ -113,6 +239,7 @@ pub fn parse_repo_config(raw: &str) -> Result<RepoConfig, String> {
     let mut active_route_facet: Option<Facet> = None;
     let mut custom_list_mode = false;
     let mut current_custom: Option<CustomRunnerConfig> = None;
+    let mut custom_item_indent: usize = 0;
     let mut custom_args_list_mode = false;
 
     let flush_custom = |cfg: &mut RepoConfig,
@@ -120,6 +247,16 @@ pub fn parse_repo_config(raw: &str) -> Result<RepoConfig, String> {
      -> Result<(), String> {
         if let Some(c) = current_custom.take() {
             c.validate()?;
+            if cfg
+                .custom_runners
+                .iter()
+                .any(|existing| existing.name.eq_ignore_ascii_case(&c.name))
+            {
+                return Err(format!(
+                    "duplicate custom runner name '{}' in .pruenzli.yml",
+                    c.name
+                ));
+            }
             cfg.custom_runners.push(c);
         }
         Ok(())
@@ -130,6 +267,11 @@ pub fn parse_repo_config(raw: &str) -> Result<RepoConfig, String> {
         let line = strip_yaml_comment(raw_line.strip_suffix('\r').unwrap_or(raw_line));
         if line.trim().is_empty() {
             continue;
+        }
+        if line.starts_with('\t') {
+            return Err(format!(
+                ".pruenzli.yml:{line_no}: tab indentation is not supported; use spaces"
+            ));
         }
 
         let indent = line.len() - line.trim_start_matches(' ').len();
@@ -203,14 +345,12 @@ pub fn parse_repo_config(raw: &str) -> Result<RepoConfig, String> {
                     custom_list_mode = true;
                 }
                 _ => {
-                    // Forward-compatible: ignore unknown top-level keys cleanly.
                     active_section = Some("_ignored".to_string());
                 }
             }
             continue;
         }
 
-        // Indented lines inside a section
         match active_section.as_deref() {
             Some("facets") => {
                 if let Some(item) = trimmed.strip_prefix("- ") {
@@ -247,7 +387,9 @@ pub fn parse_repo_config(raw: &str) -> Result<RepoConfig, String> {
             Some("facet_routes") => {
                 if let Some(item) = trimmed.strip_prefix("- ") {
                     let facet = active_route_facet.ok_or_else(|| {
-                        format!(".pruenzli.yml:{line_no}: list item under facet_routes without facet key")
+                        format!(
+                            ".pruenzli.yml:{line_no}: list item under facet_routes without facet key"
+                        )
                     })?;
                     let runner = unquote(item).trim().to_string();
                     if !runner.is_empty() {
@@ -269,13 +411,14 @@ pub fn parse_repo_config(raw: &str) -> Result<RepoConfig, String> {
             }
             Some("custom_runners") if custom_list_mode => {
                 if let Some(after_dash) = trimmed.strip_prefix("- ") {
-                    if custom_args_list_mode && indent >= 6 {
+                    if custom_args_list_mode && indent > custom_item_indent {
                         if let Some(c) = current_custom.as_mut() {
                             c.args.push(unquote(after_dash).to_string());
                         }
                         continue;
                     }
                     flush_custom(&mut cfg, &mut current_custom)?;
+                    custom_item_indent = indent;
                     custom_args_list_mode = false;
                     let mut entry = CustomRunnerConfig {
                         name: String::new(),
@@ -360,7 +503,11 @@ fn apply_custom_field(
                 .map_err(|_| format!(".pruenzli.yml:{line_no}: invalid timeout_secs '{val}'"))?;
             entry.timeout_secs = Some(secs);
         }
-        _ => {}
+        other => {
+            return Err(format!(
+                ".pruenzli.yml:{line_no}: unknown custom_runners field '{other}'"
+            ));
+        }
     }
     Ok(())
 }
@@ -420,6 +567,7 @@ fn parse_inline_list(val: &str) -> Vec<String> {
     if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         let mut items = Vec::new();
         let mut current = String::new();
+        let mut was_quoted = false;
         let mut in_single = false;
         let mut in_double = false;
         let mut escaped = false;
@@ -430,26 +578,43 @@ fn parse_inline_list(val: &str) -> Vec<String> {
             } else if ch == '\\' && in_double {
                 escaped = true;
             } else if ch == '\'' && !in_double {
-                in_single = !in_single;
-            } else if ch == '"' && !in_single {
-                in_double = !in_double;
-            } else if ch == ',' && !in_single && !in_double {
-                let s = current.trim().to_string();
-                if !s.is_empty() {
-                    items.push(s);
+                if !in_single && !was_quoted {
+                    current.clear();
                 }
-                current.clear();
-            } else {
+                in_single = !in_single;
+                was_quoted = true;
+            } else if ch == '"' && !in_single {
+                if !in_double && !was_quoted {
+                    current.clear();
+                }
+                in_double = !in_double;
+                was_quoted = true;
+            } else if ch == ',' && !in_single && !in_double {
+                if was_quoted {
+                    items.push(std::mem::take(&mut current));
+                } else {
+                    let s = current.trim().to_string();
+                    if !s.is_empty() {
+                        items.push(s);
+                    }
+                    current.clear();
+                }
+                was_quoted = false;
+            } else if in_single || in_double || !was_quoted {
                 current.push(ch);
             }
         }
-        let s = current.trim().to_string();
-        if !s.is_empty() {
-            items.push(s);
+        if was_quoted {
+            items.push(current);
+        } else {
+            let s = current.trim().to_string();
+            if !s.is_empty() {
+                items.push(s);
+            }
         }
         items
     } else {
-        let single = unquote(trimmed).trim().to_string();
+        let single = unquote(trimmed).to_string();
         if single.is_empty() {
             Vec::new()
         } else {
@@ -471,7 +636,16 @@ pub fn parse_runner_spec(
 
     if let Some(rest) = trimmed.strip_prefix("custom:") {
         let (name, model) = match rest.split_once(':') {
-            Some((n, m)) => (n.trim(), Some(m.trim().to_string())),
+            Some((n, m)) => {
+                let m = m.trim();
+                let opt = if m.is_empty() {
+                    None
+                } else {
+                    validate_model_name(m)?;
+                    Some(m.to_string())
+                };
+                (n.trim(), opt)
+            }
             None => (rest.trim(), None),
         };
         let cfg = custom_runners.iter().find(|c| c.name == name).ok_or_else(|| {
@@ -484,7 +658,16 @@ pub fn parse_runner_spec(
     }
 
     let (head, model) = match trimmed.split_once(':') {
-        Some((h, m)) => (h.trim(), Some(m.trim().to_string())),
+        Some((h, m)) => {
+            let m = m.trim();
+            let opt = if m.is_empty() {
+                None
+            } else {
+                validate_model_name(m)?;
+                Some(m.to_string())
+            };
+            (h.trim(), opt)
+        }
         None => (trimmed, None),
     };
 
@@ -503,7 +686,6 @@ pub fn parse_runner_spec(
         return Ok(RunnerSpec::built_in(k, model));
     }
 
-    // Allow referencing a configured custom runner by bare name too.
     if let Some(cfg) = custom_runners.iter().find(|c| c.name == head) {
         return Ok(RunnerSpec::custom(
             cfg.name.clone(),
@@ -551,23 +733,20 @@ pub fn resolve_execution_plan(
     let mut seen: BTreeSet<(Facet, String)> = BTreeSet::new();
 
     for &facet in facets {
-        let runners_for_facet: Vec<RunnerSpec> = if let Some(cli_list) = cli_routes.get(&facet) {
-            cli_list
-                .iter()
-                .map(|r| parse_runner_spec(r, custom_runners))
-                .collect::<Result<Vec<_>, _>>()?
-        } else if let Some(cfg_list) = config_routes.get(&facet) {
-            if cfg_list.is_empty() {
-                default_runners.to_vec()
-            } else {
+        let runners_for_facet: Vec<RunnerSpec> =
+            if let Some(cli_list) = cli_routes.get(&facet).filter(|l| !l.is_empty()) {
+                cli_list
+                    .iter()
+                    .map(|r| parse_runner_spec(r, custom_runners))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else if let Some(cfg_list) = config_routes.get(&facet).filter(|l| !l.is_empty()) {
                 cfg_list
                     .iter()
                     .map(|r| parse_runner_spec(r, custom_runners))
                     .collect::<Result<Vec<_>, _>>()?
-            }
-        } else {
-            default_runners.to_vec()
-        };
+            } else {
+                default_runners.to_vec()
+            };
 
         for runner in runners_for_facet {
             if seen.insert((facet, runner.id.clone())) {
@@ -586,7 +765,6 @@ pub fn glob_match(pattern: &str, path: &str) -> bool {
     let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
     let path_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
 
-    // Two-pointer segment DP/backtracking with `**` bookmark (linear-to-quadratic worst case).
     let (mut pi, mut si) = (0usize, 0usize);
     let (mut star_pi, mut star_si): (Option<usize>, usize) = (None, 0);
 
@@ -720,7 +898,6 @@ hints:
         assert!(glob_match("**/Cargo.lock", "Cargo.lock"));
         assert!(glob_match("src/?.rs", "src/a.rs"));
         assert!(!glob_match("src/?.rs", "src/ab.rs"));
-        // Pathological pattern must still finish instantaneously
         assert!(!glob_match(
             "a/**/a/**/a/**/a/**/b",
             "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/c"
@@ -738,5 +915,76 @@ custom_runners:
 "#;
         let err = parse_repo_config(yaml).unwrap_err();
         assert!(err.contains("{prompt}"));
+    }
+
+    #[test]
+    fn rejects_shells_batch_files_relative_paths_timeout_and_model_injection() {
+        for cmd in [
+            "sh",
+            "/bin/bash",
+            "cmd.exe",
+            "runner.bat",
+            "./local-script",
+            "/usr/bin/../bin/tool",
+            "-flag",
+            "tool\n",
+        ] {
+            let c = CustomRunnerConfig {
+                name: "x".into(),
+                command: cmd.into(),
+                args: vec![],
+                prompt_mode: PromptMode::Stdin,
+                model: None,
+                timeout_secs: Some(30),
+            };
+            assert!(
+                c.validate().is_err(),
+                "expected rejection for command '{cmd}'"
+            );
+        }
+        let zero_timeout = CustomRunnerConfig {
+            name: "x".into(),
+            command: "reviewer".into(),
+            args: vec![],
+            prompt_mode: PromptMode::Stdin,
+            model: None,
+            timeout_secs: Some(0),
+        };
+        assert!(zero_timeout.validate().is_err());
+
+        assert!(parse_runner_spec("claude:--dangerously-skip-permissions", &[]).is_err());
+        assert!(parse_runner_spec("gemini:../../v1beta/files?alt=media", &[]).is_err());
+        assert!(parse_runner_spec("anthropic:claude-sonnet-4-20250514", &[]).is_ok());
+    }
+
+    #[test]
+    fn supports_flush_yaml_args_list_cli_override_and_quoted_whitespace() {
+        let yaml = "custom_runners:\r\n  - name: flush-runner\r\n    command: reviewer\r\n    args:\r\n    - \"--read-only\"\r\n    - \"{prompt}\"\r\n    prompt_mode: arg-placeholder\r\n    model: fast-1\r\nfacet_routes:\r\n  security: [claude]\r\n";
+        let cfg = parse_repo_config(yaml).expect("flush yaml");
+        assert_eq!(cfg.custom_runners[0].args, vec!["--read-only", "{prompt}"]);
+
+        let trailing_colon =
+            parse_runner_spec("custom:flush-runner:", &cfg.custom_runners).unwrap();
+        assert_eq!(trailing_colon.model.as_deref(), Some("fast-1"));
+
+        let (facet, runners) =
+            parse_route_override("security=codex+gemini:gemini-2.5-pro").unwrap();
+        assert_eq!(facet, Facet::Security);
+        let mut cli_routes = BTreeMap::new();
+        cli_routes.insert(facet, runners);
+        let defaults = vec![parse_runner_spec("claude", &cfg.custom_runners).unwrap()];
+        let plan = resolve_execution_plan(
+            &[Facet::Security],
+            &defaults,
+            &cfg.facet_routes,
+            &cli_routes,
+            &cfg.custom_runners,
+        )
+        .unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].runner.id, "codex");
+        assert_eq!(plan[1].runner.id, "gemini:gemini-2.5-pro");
+
+        assert_eq!(parse_inline_list("[\"--sep\", \" \"]"), vec!["--sep", " "]);
     }
 }

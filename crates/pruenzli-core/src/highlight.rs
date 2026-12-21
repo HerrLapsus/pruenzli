@@ -87,7 +87,6 @@ pub fn highlight_line(lang: Language, line: &str) -> Vec<Token<'_>> {
     let len = bytes.len();
     let mut i = 0usize;
 
-    // Leading Rust attribute (`#[...]` or `#![...]`)
     if lang == Language::Rust {
         let ws = count_ascii_ws(bytes, 0);
         if ws < len
@@ -109,7 +108,6 @@ pub fn highlight_line(lang: Language, line: &str) -> Vec<Token<'_>> {
         }
     }
 
-    // YAML/TOML leading key highlighting (`key: value` or `key = value`)
     if matches!(lang, Language::Yaml | Language::Toml) {
         let ws = count_ascii_ws(bytes, 0);
         if ws < len && bytes[ws] != b'#' && bytes[ws] != b'[' {
@@ -143,7 +141,6 @@ pub fn highlight_line(lang: Language, line: &str) -> Vec<Token<'_>> {
     }
 
     while i < len {
-        // Line comments
         if is_line_comment(lang, bytes, i) {
             tokens.push(Token {
                 kind: TokenKind::Comment,
@@ -154,14 +151,15 @@ pub fn highlight_line(lang: Language, line: &str) -> Vec<Token<'_>> {
 
         let b = bytes[i];
 
-        // Strings (`"`, `'`, `` ` ``)
         if b == b'"'
             || (b == b'`' && matches!(lang, Language::TypeScript | Language::Go | Language::Shell))
             || (b == b'\''
                 && !matches!(lang, Language::Rust | Language::Json)
-                && is_string_quote(lang, bytes, i))
+                && is_string_quote(lang))
         {
-            let end = scan_string(bytes, i, b);
+            let allow_escape =
+                !(b == b'\'' && matches!(lang, Language::Shell | Language::Yaml | Language::Toml));
+            let end = scan_string(bytes, i, b, allow_escape);
             tokens.push(Token {
                 kind: TokenKind::String,
                 text: &line[i..end],
@@ -170,7 +168,6 @@ pub fn highlight_line(lang: Language, line: &str) -> Vec<Token<'_>> {
             continue;
         }
 
-        // Rust char literal or lifetime (`'a` vs `'x'`)
         if b == b'\'' && lang == Language::Rust {
             if let Some(end) = scan_rust_char_or_lifetime(line, i) {
                 let kind = if bytes.get(end - 1) == Some(&b'\'') && end > i + 1 {
@@ -187,7 +184,6 @@ pub fn highlight_line(lang: Language, line: &str) -> Vec<Token<'_>> {
             }
         }
 
-        // Numbers
         if b.is_ascii_digit() && (i == 0 || !is_ident_continue(bytes[i - 1])) {
             let end = scan_number(bytes, i);
             tokens.push(Token {
@@ -198,12 +194,10 @@ pub fn highlight_line(lang: Language, line: &str) -> Vec<Token<'_>> {
             continue;
         }
 
-        // Identifiers, keywords, types, macros, function calls
         if is_ident_start(b) {
             let end = scan_ident(bytes, i);
             let word = &line[i..end];
 
-            // Rust macro `foo!`
             if lang == Language::Rust && bytes.get(end) == Some(&b'!') {
                 tokens.push(Token {
                     kind: TokenKind::Macro,
@@ -228,7 +222,6 @@ pub fn highlight_line(lang: Language, line: &str) -> Vec<Token<'_>> {
             continue;
         }
 
-        // Operators / punctuation
         if is_operator_byte(b) {
             let start = i;
             i += 1;
@@ -242,7 +235,6 @@ pub fn highlight_line(lang: Language, line: &str) -> Vec<Token<'_>> {
             continue;
         }
 
-        // Plain span (whitespace, brackets, non-ASCII UTF-8 characters)
         let start = i;
         let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
         i += ch_len;
@@ -313,7 +305,7 @@ fn is_line_comment(lang: Language, bytes: &[u8], i: usize) -> bool {
     }
 }
 
-fn is_string_quote(lang: Language, _bytes: &[u8], _i: usize) -> bool {
+fn is_string_quote(lang: Language) -> bool {
     matches!(
         lang,
         Language::TypeScript
@@ -327,14 +319,14 @@ fn is_string_quote(lang: Language, _bytes: &[u8], _i: usize) -> bool {
     )
 }
 
-fn scan_string(bytes: &[u8], start: usize, quote: u8) -> usize {
+fn scan_string(bytes: &[u8], start: usize, quote: u8, allow_escape: bool) -> usize {
     let mut i = start + 1;
     let mut escaped = false;
     while i < bytes.len() {
         let b = bytes[i];
         if escaped {
             escaped = false;
-        } else if b == b'\\' && quote != b'\'' {
+        } else if allow_escape && b == b'\\' {
             escaped = true;
         } else if b == quote {
             return i + 1;
@@ -349,13 +341,12 @@ fn scan_rust_char_or_lifetime(line: &str, start: usize) -> Option<usize> {
     let mut chars = rest.char_indices();
     let (_, first) = chars.next()?;
     if first == '\\' {
-        // Escaped char literal like `'\n'` or `'\''`
         let (_, _) = chars.next()?;
         for (off, ch) in chars {
             if ch == '\'' {
                 return Some(start + 1 + off + 1);
             }
-            if off > 6 {
+            if off > 12 {
                 return None;
             }
         }
@@ -366,7 +357,6 @@ fn scan_rust_char_or_lifetime(line: &str, start: usize) -> Option<usize> {
             return Some(start + 1 + off + 1);
         }
     }
-    // Lifetime `'a`, `'static`, `'_`
     if first.is_ascii_alphabetic() || first == '_' {
         let bytes = line.as_bytes();
         let end = scan_ident(bytes, start + 1);
@@ -728,12 +718,19 @@ mod tests {
     #[test]
     fn highlight_always_preserves_exact_input_text() {
         let samples = [
-            (Language::Rust, "pub fn check<'a>(x: &str) -> Option<usize> { println!(\"héllo {}\", 42); // note }"),
+            (
+                Language::Rust,
+                "pub fn check<'a>(x: &str) -> Option<usize> { println!(\"héllo {}\", 42); // note }",
+            ),
             (Language::Rust, "#[derive(Debug, Clone)]"),
-            (Language::TypeScript, "export const count: number = fetchData('url') + 1; // ok"),
+            (
+                Language::TypeScript,
+                "export const count: number = fetchData('url') + 1; // ok",
+            ),
             (Language::Python, "def run(x: int) -> bool: return x > 0 # check"),
             (Language::Yaml, "  security: [claude, anthropic:sonnet] # route"),
             (Language::Sql, "SELECT id FROM users WHERE active = true -- comment"),
+            (Language::Rust, "let lone = '; // odd"),
         ];
 
         for (lang, line) in samples {
@@ -769,5 +766,27 @@ mod tests {
         assert_eq!(detect_language("apps/web/App.tsx"), Language::TypeScript);
         assert_eq!(detect_language(".pruenzli.yml"), Language::Yaml);
         assert_eq!(detect_language("Cargo.toml"), Language::Toml);
+    }
+
+    #[test]
+    fn handles_escaped_single_quotes_unicode_rust_chars_and_markdown() {
+        let py = highlight_line(Language::Python, "s = 'it\\'s ok'");
+        assert!(py
+            .iter()
+            .any(|t| t.kind == TokenKind::String && t.text == "'it\\'s ok'"));
+
+        let rs = highlight_line(Language::Rust, "let c = '\\u{1F600}'; let e = 'é';");
+        assert!(rs
+            .iter()
+            .any(|t| t.kind == TokenKind::String && t.text == "'\\u{1F600}'"));
+        assert!(rs
+            .iter()
+            .any(|t| t.kind == TokenKind::String && t.text == "'é'"));
+
+        assert!(highlight_line(Language::Rust, "").is_empty());
+        let md = highlight_line(Language::Markdown, "## Heading");
+        assert_eq!(md[0].kind, TokenKind::Keyword);
+        let md_fence = highlight_line(Language::Markdown, "```rust");
+        assert_eq!(md_fence[0].kind, TokenKind::Attribute);
     }
 }

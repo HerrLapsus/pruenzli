@@ -6,6 +6,57 @@ use crate::review::{
     ContextDoc, DiffLineKind, ExecutionSlot, Finding, QualityBar, ReviewResult, ReviewTarget,
 };
 
+/// Break HTML comment open/close sequences (`<!--`, `-->`, `--!>`) in untrusted Markdown text so
+/// LLM output can never forge deduplication markers or corrupt HTML comment framing.
+pub fn sanitize_html_comments(input: &str) -> String {
+    let mut s = input.to_string();
+    loop {
+        let next = s
+            .replace("<!--", "< !--")
+            .replace("--!>", "-- !>")
+            .replace("-->", "-- >");
+        if next == s {
+            return next;
+        }
+        s = next;
+    }
+}
+
+/// Collapse CR/LF into spaces for single-line Markdown heading/bullet contexts.
+fn single_line_md(input: &str) -> String {
+    let collapsed: String = input
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    sanitize_html_comments(collapsed.trim())
+}
+
+/// Format an inline Markdown code span using a backtick delimiter strictly longer than any
+/// backtick run inside `content` (matching `safe_code_fence`).
+pub fn inline_code_span(content: &str) -> String {
+    let clean = single_line_md(content);
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for ch in clean.chars() {
+        if ch == '`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    let delim = "`".repeat(max_run + 1);
+    if clean.starts_with('`')
+        || clean.ends_with('`')
+        || clean.starts_with(' ')
+        || clean.ends_with(' ')
+    {
+        format!("{delim} {clean} {delim}")
+    } else {
+        format!("{delim}{clean}{delim}")
+    }
+}
+
 /// Render a full Markdown review report including inline referenced hunks and provenance.
 pub fn render_review_markdown(review: &ReviewResult) -> String {
     let mut out = String::new();
@@ -16,15 +67,26 @@ pub fn render_review_markdown(review: &ReviewResult) -> String {
     out.push_str(&format!(
         "- **Verdict:** {} — {}\n",
         review.verdict.kind.as_str(),
-        review.verdict.reason
+        single_line_md(&review.verdict.reason)
     ));
     out.push_str(&format!("- **Quality Bar:** {}\n", review.bar.as_str()));
-    out.push_str(&format!("- **Repository:** `{}`\n", review.target.repo_dir));
+    out.push_str(&format!(
+        "- **Repository:** {}\n",
+        inline_code_span(&review.target.repo_dir)
+    ));
     if let Some(pr) = review.target.pr_number {
-        let title = review.target.pr_title.as_deref().unwrap_or("");
+        let title = review
+            .target
+            .pr_title
+            .as_deref()
+            .map(single_line_md)
+            .unwrap_or_default();
         out.push_str(&format!("- **Pull Request:** #{pr} {title}\n"));
     } else {
-        out.push_str(&format!("- **Base Ref:** `{}`\n", review.target.base_ref));
+        out.push_str(&format!(
+            "- **Base Ref:** {}\n",
+            inline_code_span(&review.target.base_ref)
+        ));
     }
     out.push_str(&format!(
         "- **Diff Coverage:** {} file(s){}\n",
@@ -46,9 +108,9 @@ pub fn render_review_markdown(review: &ReviewResult) -> String {
         out.push_str("## Routing Matrix\n\n");
         for slot in &review.execution_plan {
             out.push_str(&format!(
-                "- `{}` -> `{}`\n",
+                "- `{}` -> {}\n",
                 slot.facet.as_str(),
-                slot.runner.id
+                inline_code_span(&slot.runner.id)
             ));
         }
         out.push('\n');
@@ -58,11 +120,11 @@ pub fn render_review_markdown(review: &ReviewResult) -> String {
         out.push_str("## Hint Answers\n\n");
         for ha in &review.hint_answers {
             out.push_str(&format!(
-                "- **{}** *(via `{}` / `{}`)*: {}\n",
-                ha.hint,
-                ha.runner_id,
+                "- **{}** *(via {} / `{}`)*: {}\n",
+                single_line_md(&ha.hint),
+                inline_code_span(&ha.runner_id),
                 ha.facet.as_str(),
-                ha.answer
+                sanitize_html_comments(&ha.answer)
             ));
         }
         out.push('\n');
@@ -73,16 +135,16 @@ pub fn render_review_markdown(review: &ReviewResult) -> String {
         out.push_str("No findings reported.\n\n");
     } else {
         for finding in &review.findings {
-            let runners: Vec<&str> = finding
+            let runners: Vec<String> = finding
                 .sources
                 .iter()
-                .map(|s| s.runner_id.as_str())
+                .map(|s| single_line_md(&s.runner_id))
                 .collect();
             out.push_str(&format!(
-                "### [{}] {} (`{}`)\n\n",
+                "### [{}] {} ({})\n\n",
                 finding.severity.badge(),
-                finding.title,
-                finding.id
+                single_line_md(&finding.title),
+                inline_code_span(&finding.id)
             ));
             out.push_str(&format!(
                 "- **Facet:** `{}` | **Impact:** `{}` | **Likelihood:** `{}` | **Status:** `{}` | **Consensus:** {} ({})\n",
@@ -94,10 +156,10 @@ pub fn render_review_markdown(review: &ReviewResult) -> String {
                 runners.join(", ")
             ));
             out.push_str(&format!(
-                "- **Location:** `{}`\n\n",
-                finding.location_label()
+                "- **Location:** {}\n\n",
+                inline_code_span(&finding.location_label())
             ));
-            out.push_str(&finding.body);
+            out.push_str(&sanitize_html_comments(&finding.body));
             out.push_str("\n\n");
 
             if let Some(snippet) = &finding.snippet {
@@ -121,7 +183,7 @@ pub fn render_review_markdown(review: &ReviewResult) -> String {
 
             if let Some(suggestion) = &finding.suggestion {
                 out.push_str("**Suggested fix:**\n\n");
-                out.push_str(suggestion);
+                out.push_str(&sanitize_html_comments(suggestion));
                 out.push_str("\n\n");
             }
         }
@@ -130,7 +192,7 @@ pub fn render_review_markdown(review: &ReviewResult) -> String {
     if !review.takeaways.is_empty() {
         out.push_str("## Takeaways\n\n");
         for takeaway in &review.takeaways {
-            out.push_str(&format!("- {takeaway}\n"));
+            out.push_str(&format!("- {}\n", single_line_md(takeaway)));
         }
         out.push('\n');
     }
@@ -139,10 +201,10 @@ pub fn render_review_markdown(review: &ReviewResult) -> String {
         out.push_str("## Task Failures\n\n");
         for fail in &review.failures {
             out.push_str(&format!(
-                "- `{}` / `{}`: {}\n",
+                "- `{}` / {}: {}\n",
                 fail.facet.as_str(),
-                fail.runner_id,
-                fail.error
+                inline_code_span(&fail.runner_id),
+                single_line_md(&fail.error)
             ));
         }
         out.push('\n');
@@ -163,8 +225,14 @@ pub fn render_dry_run_markdown(
 ) -> String {
     let mut out = String::new();
     out.push_str("# pruenzli Dry Run\n\n");
-    out.push_str(&format!("- **Repository:** `{}`\n", target.repo_dir));
-    out.push_str(&format!("- **Base Ref:** `{}`\n", target.base_ref));
+    out.push_str(&format!(
+        "- **Repository:** {}\n",
+        inline_code_span(&target.repo_dir)
+    ));
+    out.push_str(&format!(
+        "- **Base Ref:** {}\n",
+        inline_code_span(&target.base_ref)
+    ));
     if let Some(pr) = target.pr_number {
         out.push_str(&format!("- **Pull Request:** #{pr}\n"));
     }
@@ -186,9 +254,9 @@ pub fn render_dry_run_markdown(
     } else {
         for slot in plan {
             out.push_str(&format!(
-                "- `{}` -> `{}`\n",
+                "- `{}` -> {}\n",
                 slot.facet.as_str(),
-                slot.runner.id
+                inline_code_span(&slot.runner.id)
             ));
         }
         out.push('\n');
@@ -197,7 +265,11 @@ pub fn render_dry_run_markdown(
     if !diff_files.is_empty() {
         out.push_str("## Diff Files\n\n");
         for f in diff_files {
-            out.push_str(&format!("- `{}` ({} hunk(s))\n", f.new_path, f.hunks.len()));
+            out.push_str(&format!(
+                "- {} ({} hunk(s))\n",
+                inline_code_span(&f.new_path),
+                f.hunks.len()
+            ));
         }
         out.push('\n');
     }
@@ -206,8 +278,8 @@ pub fn render_dry_run_markdown(
         out.push_str("## Context Docs\n\n");
         for d in context_docs {
             out.push_str(&format!(
-                "- `{}` ({} bytes{})\n",
-                d.path,
+                "- {} ({} bytes{})\n",
+                inline_code_span(&d.path),
                 d.content.len(),
                 if d.truncated { ", truncated" } else { "" }
             ));
@@ -259,10 +331,9 @@ pub fn format_finding_for_agent(finding: &Finding, repo_dir: Option<&str>) -> St
     out
 }
 
-/// Format an approved finding into a bounded, sanitized GitHub PR comment (`REQ-GH-01`).
-/// Keeps output safely <= 20 KB so Windows `CreateProcessW` argv limits (32 KB) are never hit.
+/// Format an approved finding into a strictly bounded (`<= 20_000` bytes), HTML-comment-sanitized
+/// GitHub PR comment (`REQ-GH-01`) safe under Windows `CreateProcessW` argv limits.
 pub fn format_pr_comment(finding: &Finding) -> String {
-    // Strictly sanitize marker ID so HTML comment cannot contain `--` or breakout chars.
     let mut safe_id: String = finding
         .id
         .chars()
@@ -271,12 +342,17 @@ pub fn format_pr_comment(finding: &Finding) -> String {
     while safe_id.contains("--") {
         safe_id = safe_id.replace("--", "-");
     }
-    let safe_id = safe_id.trim_matches('-').to_string();
+    let safe_id = safe_id.trim_matches('-');
+    let safe_id = if safe_id.is_empty() {
+        "unknown"
+    } else {
+        safe_id
+    };
 
-    let runners: Vec<&str> = finding
+    let runners: Vec<String> = finding
         .sources
         .iter()
-        .map(|s| s.runner_id.as_str())
+        .map(|s| single_line_md(&s.runner_id))
         .collect();
 
     let mut body = String::new();
@@ -284,12 +360,12 @@ pub fn format_pr_comment(finding: &Finding) -> String {
     body.push_str(&format!(
         "### [{}] {} (`{}`)\n\n",
         finding.severity.badge(),
-        finding.title,
+        single_line_md(&finding.title),
         finding.facet.as_str()
     ));
     body.push_str(&format!(
-        "- **Location:** `{}`\n- **Impact / Likelihood:** `{}` / `{}`\n- **Runners:** {}\n\n",
-        finding.location_label(),
+        "- **Location:** {}\n- **Impact / Likelihood:** `{}` / `{}`\n- **Runners:** {}\n\n",
+        inline_code_span(&finding.location_label()),
         finding.impact.as_str(),
         finding.likelihood.as_str(),
         if runners.is_empty() {
@@ -298,22 +374,47 @@ pub fn format_pr_comment(finding: &Finding) -> String {
             runners.join(", ")
         }
     ));
-    body.push_str(&finding.body);
+    body.push_str(&sanitize_html_comments(&finding.body));
     body.push('\n');
 
     if let Some(suggestion) = &finding.suggestion {
         body.push_str("\n**Suggested fix:**\n\n");
-        body.push_str(suggestion);
+        body.push_str(&sanitize_html_comments(suggestion));
         body.push('\n');
     }
 
     const MAX_PR_COMMENT_BYTES: usize = 20_000;
-    let (bounded, truncated) = truncate_utf8(&body, MAX_PR_COMMENT_BYTES);
-    if truncated {
-        format!("{bounded}\n\n*(truncated by pruenzli)*")
-    } else {
-        bounded.to_string()
+    const SUFFIX: &str = "\n\n*(truncated by pruenzli)*";
+    if body.len() <= MAX_PR_COMMENT_BYTES {
+        return body;
     }
+
+    // Reserve headroom for closing any open backtick fence + truncation note.
+    let head_budget = MAX_PR_COMMENT_BYTES.saturating_sub(SUFFIX.len() + 32);
+    let (head, _) = truncate_utf8(&body, head_budget);
+    let mut out = head.to_string();
+    if let Some(open_fence_len) = unclosed_backtick_fence_len(&out) {
+        out.push('\n');
+        out.push_str(&"`".repeat(open_fence_len.min(16)));
+    }
+    out.push_str(SUFFIX);
+    out
+}
+
+fn unclosed_backtick_fence_len(md: &str) -> Option<usize> {
+    let mut open: Option<usize> = None;
+    for line in md.lines() {
+        let trimmed = line.trim_start();
+        let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+        if let Some(len) = open {
+            if ticks >= len && trimmed[ticks..].trim().is_empty() {
+                open = None;
+            }
+        } else if ticks >= 3 && !trimmed[ticks..].contains('`') {
+            open = Some(ticks);
+        }
+    }
+    open
 }
 
 #[cfg(test)]
@@ -322,19 +423,19 @@ mod tests {
     use crate::review::{FindingStatus, RiskLevel, RunnerKind, RunnerSource, Severity};
 
     #[test]
-    fn pr_comment_sanitizes_html_marker_and_bounds_length() {
+    fn pr_comment_sanitizes_html_markers_inline_code_and_closes_truncated_fences() {
         let finding = Finding {
-            id: "f-abc-->evil".into(),
+            id: "---".into(),
             facet: crate::review::Facet::Security,
             severity: Severity::High,
             impact: RiskLevel::High,
             likelihood: RiskLevel::Medium,
-            title: "Test finding".into(),
-            body: "x".repeat(25_000),
-            path: Some("src/main.rs".into()),
+            title: "Test <!-- forged -->\nHeading".into(),
+            body: format!("```rust\n{}\n```", "x".repeat(25_000)),
+            path: Some("src/`weird`.rs".into()),
             line: Some(12),
             end_line: None,
-            suggestion: Some("Use safe call".into()),
+            suggestion: Some("<!-- pruenzli-finding:other --> --!>".into()),
             snippet: None,
             sources: vec![RunnerSource {
                 runner_id: "claude".into(),
@@ -348,7 +449,14 @@ mod tests {
         };
 
         let comment = format_pr_comment(&finding);
-        assert!(comment.starts_with("<!-- pruenzli-finding:f-abc-evil -->"));
-        assert!(comment.len() <= 20_100);
+        assert!(comment.starts_with("<!-- pruenzli-finding:unknown -->\n"));
+        assert!(comment.len() <= 20_000);
+        // Only the very first marker line may contain `<!--` or `-->`
+        let after_first_line = comment.split_once('\n').map_or("", |(_, rest)| rest);
+        assert!(!after_first_line.contains("<!--"));
+        assert!(!after_first_line.contains("-->"));
+        assert!(!after_first_line.contains("--!>"));
+        assert!(comment.contains("``src/`weird`.rs:12``"));
+        assert!(comment.contains("\n```\n\n*(truncated by pruenzli)*"));
     }
 }

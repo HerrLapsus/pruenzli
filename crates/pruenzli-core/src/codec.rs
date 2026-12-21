@@ -5,6 +5,7 @@ use crate::review::{
     RunnerSource, RunnerSpec, Severity,
 };
 use serde::Deserialize;
+use std::collections::HashSet;
 
 /// Decoded structured result from a single `(facet, runner)` execution.
 #[derive(Debug, Clone, PartialEq)]
@@ -16,26 +17,27 @@ pub struct DecodedFacetOutput {
 
 #[derive(Debug, Deserialize)]
 struct RawFacetResponse {
+    /// Required by the review schema so arbitrary JSON envelopes (`{}`, `{"error": ...}`)
+    /// are never silently accepted as 0-finding success.
+    findings: Option<Vec<RawFinding>>,
     #[serde(default)]
-    findings: Vec<RawFinding>,
+    takeaways: Option<Vec<String>>,
     #[serde(default)]
-    takeaways: Vec<String>,
-    #[serde(default)]
-    hint_answers: Vec<RawHintAnswer>,
+    hint_answers: Option<Vec<RawHintAnswer>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawFinding {
     #[serde(default)]
-    severity: String,
+    severity: Option<String>,
     #[serde(default)]
-    impact: String,
+    impact: Option<String>,
     #[serde(default)]
-    likelihood: String,
+    likelihood: Option<String>,
     #[serde(default)]
-    title: String,
+    title: Option<String>,
     #[serde(default)]
-    body: String,
+    body: Option<String>,
     #[serde(default)]
     path: Option<String>,
     #[serde(default)]
@@ -51,40 +53,61 @@ struct RawFinding {
 #[derive(Debug, Deserialize)]
 struct RawHintAnswer {
     #[serde(default)]
-    hint: String,
+    hint: Option<String>,
     #[serde(default)]
-    answer: String,
+    answer: Option<String>,
 }
 
-/// Extract candidate JSON object slices from raw LLM output:
-/// 1. Fenced ```json ... ``` or ``` ... ``` blocks first (in order)
+/// Validate that a settled finding ID matches strict `[A-Za-z0-9_-]{1,64}`.
+pub fn is_valid_settled_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Extract candidate JSON object slices from raw LLM output in $O(n)$ time:
+/// 1. Line-delimited fenced blocks (` ```json ... ``` ` or 4+ backtick fences), immune to embedded backticks
 /// 2. Whole trimmed output if it starts with `{`
 /// 3. Balanced top-level `{ ... }` objects respecting quoted strings & escapes
 pub fn extract_json_candidates(raw: &str) -> Vec<&str> {
     let mut candidates: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
 
-    // 1. Scan markdown code fences
-    let mut search_from = 0usize;
-    while let Some(rel_start) = raw[search_from..].find("```") {
-        let fence_start = search_from + rel_start;
-        let after_ticks = fence_start + 3;
-        let Some(nl_rel) = raw[after_ticks..].find('\n') else {
-            break;
-        };
-        let body_start = after_ticks + nl_rel + 1;
-        let Some(close_rel) = raw[body_start..].find("```") else {
-            break;
-        };
-        let body = raw[body_start..body_start + close_rel].trim();
-        if body.starts_with('{') && body.ends_with('}') {
-            candidates.push(body);
+    // 1. Line-based Markdown fence scanner (`>= 3` backticks at line start, closed by `>= N` backticks)
+    let mut open_fence_len: Option<usize> = None;
+    let mut body_start: usize = 0;
+    let mut offset: usize = 0;
+
+    for raw_line in raw.split_inclusive('\n') {
+        let line_len = raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        let tick_count = trimmed.bytes().take_while(|&b| b == b'`').count();
+
+        if let Some(fence_len) = open_fence_len {
+            let after_ticks = trimmed[tick_count..].trim();
+            if tick_count >= fence_len && after_ticks.is_empty() {
+                let body = raw[body_start..offset].trim();
+                if body.starts_with('{') && body.ends_with('}') && seen.insert(body) {
+                    candidates.push(body);
+                }
+                open_fence_len = None;
+            }
+        } else if tick_count >= 3 {
+            let info = trimmed[tick_count..].trim();
+            if !info.contains('`') {
+                open_fence_len = Some(tick_count);
+                body_start = offset + line_len;
+            }
         }
-        search_from = body_start + close_rel + 3;
+        offset += line_len;
     }
 
     // 2. Whole trimmed body
     let trimmed = raw.trim();
-    if trimmed.starts_with('{') && trimmed.ends_with('}') && !candidates.contains(&trimmed) {
+    if trimmed.starts_with('{') && trimmed.ends_with('}') && seen.insert(trimmed) {
         candidates.push(trimmed);
     }
 
@@ -117,7 +140,7 @@ pub fn extract_json_candidates(raw: &str) -> Vec<&str> {
                 if depth == 0 {
                     if let Some(s) = start.take() {
                         let slice = &raw[s..=idx];
-                        if !candidates.contains(&slice) {
+                        if seen.insert(slice) {
                             candidates.push(slice);
                         }
                     }
@@ -144,14 +167,21 @@ pub fn decode_facet_response(
         ));
     }
 
-    let mut last_err = String::new();
+    let mut last_err = "no JSON candidate contained a 'findings' array".to_string();
     for candidate in candidates {
         match serde_json::from_str::<RawFacetResponse>(candidate) {
             Ok(parsed) => {
-                let findings = parsed
-                    .findings
+                let Some(raw_findings) = parsed.findings else {
+                    last_err = "JSON object is missing required 'findings' array".to_string();
+                    continue;
+                };
+
+                let findings = raw_findings
                     .into_iter()
-                    .filter(|f| !f.title.trim().is_empty() || !f.body.trim().is_empty())
+                    .filter(|f| {
+                        f.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                            || f.body.as_deref().is_some_and(|b| !b.trim().is_empty())
+                    })
                     .map(|f| {
                         let path = f
                             .path
@@ -163,33 +193,34 @@ pub fn decode_facet_response(
                             .end_line
                             .filter(|&e| e > 0)
                             .map(|e| line.map_or(e, |s| e.max(s)));
-                        let title = if f.title.trim().is_empty() {
-                            f.body
+                        let raw_body = f.body.as_deref().unwrap_or("").trim();
+                        let raw_title = f.title.as_deref().unwrap_or("").trim();
+                        let title = if raw_title.is_empty() {
+                            raw_body
                                 .lines()
-                                .next()
+                                .find(|l| !l.trim().is_empty())
                                 .unwrap_or("Untitled finding")
                                 .trim()
                                 .chars()
                                 .take(100)
                                 .collect()
                         } else {
-                            f.title.trim().to_string()
+                            raw_title.to_string()
                         };
-                        let body = if f.body.trim().is_empty() {
+                        let body = if raw_body.is_empty() {
                             title.clone()
                         } else {
-                            f.body.trim().to_string()
+                            raw_body.to_string()
                         };
-                        let severity = Severity::parse_lossy(&f.severity);
-                        let impact = if f.impact.trim().is_empty() {
-                            default_risk_for_severity(severity)
-                        } else {
-                            RiskLevel::parse_lossy(&f.impact)
+                        let severity =
+                            Severity::parse_lossy(f.severity.as_deref().unwrap_or("nit"));
+                        let impact = match f.impact.as_deref().map(str::trim) {
+                            Some(s) if !s.is_empty() => RiskLevel::parse_lossy(s),
+                            _ => default_risk_for_severity(severity),
                         };
-                        let likelihood = if f.likelihood.trim().is_empty() {
-                            RiskLevel::Medium
-                        } else {
-                            RiskLevel::parse_lossy(&f.likelihood)
+                        let likelihood = match f.likelihood.as_deref().map(str::trim) {
+                            Some(s) if !s.is_empty() => RiskLevel::parse_lossy(s),
+                            _ => RiskLevel::Medium,
                         };
                         let id = stable_finding_id(facet, path.as_deref(), line, &title);
                         let suggestion = f
@@ -225,6 +256,7 @@ pub fn decode_facet_response(
 
                 let takeaways = parsed
                     .takeaways
+                    .unwrap_or_default()
                     .into_iter()
                     .map(|t| t.trim().to_string())
                     .filter(|t| !t.is_empty())
@@ -232,13 +264,20 @@ pub fn decode_facet_response(
 
                 let hint_answers = parsed
                     .hint_answers
+                    .unwrap_or_default()
                     .into_iter()
-                    .filter(|h| !h.hint.trim().is_empty() && !h.answer.trim().is_empty())
-                    .map(|h| HintAnswer {
-                        hint: h.hint.trim().to_string(),
-                        answer: h.answer.trim().to_string(),
-                        runner_id: runner.id.clone(),
-                        facet,
+                    .filter_map(|h| {
+                        let hint = h.hint?.trim().to_string();
+                        let answer = h.answer?.trim().to_string();
+                        if hint.is_empty() || answer.is_empty() {
+                            return None;
+                        }
+                        Some(HintAnswer {
+                            hint,
+                            answer,
+                            runner_id: runner.id.clone(),
+                            facet,
+                        })
                     })
                     .collect();
 
@@ -291,27 +330,35 @@ pub fn encode_settled_json(ids: &[String]) -> String {
         .unwrap_or_else(|_| "{\"settled_ids\":[]}".to_string())
 }
 
-/// Decode settled finding IDs from either `{"settled_ids": [...]}` or a bare `["id1", "id2"]` JSON array.
+/// Decode settled finding IDs from either `{"settled_ids": [...]}` or a bare `["id1", "id2"]` JSON
+/// array, strictly validating each ID as `[A-Za-z0-9_-]{1,64}`.
 pub fn decode_settled_json(raw: &str) -> Result<Vec<String>, String> {
     let val: serde_json::Value =
         serde_json::from_str(raw).map_err(|e| format!("invalid settled JSON: {e}"))?;
-    if let Some(arr) = val.as_array() {
-        return Ok(arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::trim))
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect());
+    let arr = if let Some(a) = val.as_array() {
+        a
+    } else if let Some(a) = val.get("settled_ids").and_then(|v| v.as_array()) {
+        a
+    } else {
+        return Err(
+            "settled JSON must be an array or an object containing 'settled_ids'".to_string(),
+        );
+    };
+
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err("settled_ids entries must be strings".to_string());
+        };
+        let trimmed = s.trim();
+        if !is_valid_settled_id(trimmed) {
+            return Err(format!(
+                "invalid settled finding id '{trimmed}' (expected [A-Za-z0-9_-]{{1,64}})"
+            ));
+        }
+        out.push(trimmed.to_string());
     }
-    if let Some(arr) = val.get("settled_ids").and_then(|v| v.as_array()) {
-        return Ok(arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::trim))
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect());
-    }
-    Err("settled JSON must be an array or an object containing 'settled_ids'".to_string())
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -320,38 +367,54 @@ mod tests {
     use crate::review::RunnerKind;
 
     #[test]
-    fn decodes_fenced_json_with_surrounding_prose() {
+    fn decodes_fenced_json_with_embedded_backticks_and_preceding_prose_json() {
         let raw = r#"
-Here is my review:
-```json
+Note: avoid returning `{"error": "ignored"}` from handlers.
+
+````json
 {
   "findings": [
     {
       "severity": "high",
-      "impact": "high",
+      "impact": null,
       "likelihood": "medium",
-      "title": "Shell injection in custom runner",
-      "body": "Using sh -c allows metacharacter execution.",
+      "title": "",
+      "body": "\nShell injection in custom runner.\nUse safe spawn.",
       "path": "crates/pruenzli-engine/src/proc.rs",
       "line": 22,
       "end_line": 28,
-      "suggestion": "Use Command::new(program).args(args) directly.",
+      "suggestion": "```rust\nCommand::new(prog)\n```",
       "confidence": 0.95
     }
   ],
   "takeaways": ["Ensure argv-only spawning everywhere."],
   "hint_answers": [{"hint": "Check shell safety", "answer": "Found 1 shell invocation."}]
 }
-```
+````
 Done!
 "#;
         let runner = RunnerSpec::built_in(RunnerKind::Claude, None);
         let decoded = decode_facet_response(raw, Facet::Security, &runner).expect("decode");
         assert_eq!(decoded.findings.len(), 1);
         assert_eq!(decoded.findings[0].severity, Severity::High);
+        assert_eq!(decoded.findings[0].impact, RiskLevel::High);
+        assert_eq!(
+            decoded.findings[0].title,
+            "Shell injection in custom runner."
+        );
         assert_eq!(decoded.findings[0].line, Some(22));
         assert_eq!(decoded.takeaways.len(), 1);
         assert_eq!(decoded.hint_answers.len(), 1);
+    }
+
+    #[test]
+    fn rejects_error_envelopes_and_empty_objects() {
+        let runner = RunnerSpec::built_in(RunnerKind::OpenAi, None);
+        assert!(
+            decode_facet_response(r#"{"error": "rate limit"}"#, Facet::Security, &runner).is_err()
+        );
+        assert!(decode_facet_response("{}", Facet::Security, &runner).is_err());
+        assert!(decode_facet_response("not json at all", Facet::Security, &runner).is_err());
     }
 
     #[test]
@@ -361,9 +424,15 @@ Done!
     }
 
     #[test]
-    fn settled_json_round_trips() {
+    fn settled_json_validates_ids_and_supports_bare_arrays() {
         let encoded = encode_settled_json(&["f-1".into(), "f-2".into()]);
         let decoded = decode_settled_json(&encoded).expect("decode");
         assert_eq!(decoded, vec!["f-1".to_string(), "f-2".to_string()]);
+
+        let bare = decode_settled_json(r#"["f-abc", "f_123"]"#).expect("bare");
+        assert_eq!(bare, vec!["f-abc".to_string(), "f_123".to_string()]);
+
+        assert!(decode_settled_json(r#"["evil\ninjection"]"#).is_err());
+        assert!(decode_settled_json(r#"{"other": []}"#).is_err());
     }
 }

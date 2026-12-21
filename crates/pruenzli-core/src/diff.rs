@@ -80,12 +80,12 @@ pub fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
         if let Some(file) = current_file.as_mut() {
             if current_hunk.is_none() {
                 if let Some(from) = line.strip_prefix("rename from ") {
-                    file.old_path = Some(clean_diff_path(from));
+                    file.old_path = Some(clean_diff_path(from, false));
                     file.is_renamed = true;
                     continue;
                 }
                 if let Some(to) = line.strip_prefix("rename to ") {
-                    file.new_path = clean_diff_path(to);
+                    file.new_path = clean_diff_path(to, false);
                     file.is_renamed = true;
                     continue;
                 }
@@ -101,7 +101,7 @@ pub fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
                     if old_hdr == "/dev/null" {
                         file.old_path = None;
                     } else {
-                        file.old_path = Some(clean_diff_path(old_hdr));
+                        file.old_path = Some(clean_diff_path(old_hdr, true));
                     }
                     continue;
                 }
@@ -109,7 +109,7 @@ pub fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
                     if new_hdr == "/dev/null" {
                         file.is_deleted = true;
                     } else {
-                        file.new_path = clean_diff_path(new_hdr);
+                        file.new_path = clean_diff_path(new_hdr, true);
                     }
                     continue;
                 }
@@ -174,56 +174,144 @@ pub fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
     files
 }
 
-fn clean_diff_path(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('"');
-    let without_tab = trimmed.split('\t').next().unwrap_or(trimmed);
-    normalize_rel_path(without_tab)
+fn strip_trailing_tab_outside_quotes(raw: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == '\t' && !in_quotes {
+            return &raw[..idx];
+        }
+    }
+    raw
+}
+
+fn unescape_git_quoted(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            match next {
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b'0'..=b'3' if i + 3 < bytes.len() => {
+                    let b1 = bytes[i + 1];
+                    let b2 = bytes[i + 2];
+                    let b3 = bytes[i + 3];
+                    if (b'0'..=b'7').contains(&b2) && (b'0'..=b'7').contains(&b3) {
+                        let val = ((b1 - b'0') << 6) | ((b2 - b'0') << 3) | (b3 - b'0');
+                        out.push(val);
+                        i += 4;
+                    } else {
+                        out.push(next);
+                        i += 2;
+                    }
+                }
+                _ => {
+                    out.push(next);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn clean_diff_path(raw: &str, strip_git_ab_prefix: bool) -> String {
+    let without_tab = strip_trailing_tab_outside_quotes(raw).trim();
+    let unquoted =
+        if without_tab.len() >= 2 && without_tab.starts_with('"') && without_tab.ends_with('"') {
+            unescape_git_quoted(&without_tab[1..without_tab.len() - 1])
+        } else {
+            without_tab.to_string()
+        };
+
+    let stripped = if strip_git_ab_prefix {
+        unquoted
+            .strip_prefix("a/")
+            .or_else(|| unquoted.strip_prefix("b/"))
+            .unwrap_or(&unquoted)
+    } else {
+        unquoted.as_str()
+    };
+    normalize_rel_path(stripped)
+}
+
+fn take_diff_header_token(input: &str) -> (String, &str) {
+    let trimmed = input.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        let mut escaped = false;
+        for (idx, ch) in after_open.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                let raw_tok = &trimmed[..idx + 2];
+                let rest = &after_open[idx + 1..];
+                return (raw_tok.to_string(), rest);
+            }
+        }
+        return (trimmed.to_string(), "");
+    }
+
+    if let Some(split_idx) = trimmed.find(" \"b/") {
+        return (trimmed[..split_idx].to_string(), &trimmed[split_idx + 1..]);
+    }
+    if let Some(split_idx) = trimmed.find(" b/") {
+        return (trimmed[..split_idx].to_string(), &trimmed[split_idx + 1..]);
+    }
+    match trimmed.split_once(char::is_whitespace) {
+        Some((tok, rest)) => (tok.to_string(), rest),
+        None => (trimmed.to_string(), ""),
+    }
 }
 
 fn parse_diff_git_header(rest: &str) -> (String, String) {
-    // Handle both unquoted (`a/foo b/foo`) and quoted (`"a/my file" "b/my file"`) headers.
-    if rest.starts_with('"') {
-        let mut parts = Vec::new();
-        let mut current = String::new();
-        let mut in_quotes = false;
-        let mut escaped = false;
-        for ch in rest.chars() {
-            if escaped {
-                current.push(ch);
-                escaped = false;
-            } else if ch == '\\' && in_quotes {
-                escaped = true;
-            } else if ch == '"' {
-                if in_quotes {
-                    parts.push(std::mem::take(&mut current));
-                }
-                in_quotes = !in_quotes;
-            } else if in_quotes {
-                current.push(ch);
-            }
-        }
-        if parts.len() >= 2 {
-            return (clean_diff_path(&parts[0]), clean_diff_path(&parts[1]));
-        }
-    }
-
-    if let Some(split_idx) = rest.find(" b/") {
-        let a = &rest[..split_idx];
-        let b = &rest[split_idx + 1..];
-        return (clean_diff_path(a), clean_diff_path(b));
-    }
-
-    let mut iter = rest.split_whitespace();
-    let a = iter.next().map(clean_diff_path).unwrap_or_default();
-    let b = iter
-        .next()
-        .map(clean_diff_path)
-        .unwrap_or_else(|| a.clone());
+    let (tok_a, remainder) = take_diff_header_token(rest);
+    let (tok_b, _) = take_diff_header_token(remainder);
+    let a = clean_diff_path(&tok_a, true);
+    let b = if tok_b.trim().is_empty() {
+        a.clone()
+    } else {
+        clean_diff_path(&tok_b, true)
+    };
     (a, b)
 }
 
 fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
-    // Format: @@ -old_start[,old_count] +new_start[,new_count] @@ ...
     let rest = line.strip_prefix("@@ ")?;
     let end_idx = rest.find(" @@")?;
     let ranges = &rest[..end_idx];
@@ -337,11 +425,14 @@ pub fn extract_snippet(
         return None;
     }
 
-    let file = files.iter().find(|f| {
-        f.new_path == target_path
-            || f.old_path.as_deref() == Some(target_path.as_str())
-            || f.new_path.ends_with(&format!("/{target_path}"))
-    })?;
+    // Prefer exact match first, falling back to a path-boundary suffix match.
+    let file = files
+        .iter()
+        .find(|f| f.new_path == target_path || f.old_path.as_deref() == Some(target_path.as_str()))
+        .or_else(|| {
+            let suffix = format!("/{target_path}");
+            files.iter().find(|f| f.new_path.ends_with(&suffix))
+        })?;
 
     if file.hunks.is_empty() {
         return None;
@@ -349,8 +440,12 @@ pub fn extract_snippet(
 
     let target_end = end_line.unwrap_or(line).max(line);
     let best_hunk = file.hunks.iter().min_by_key(|h| {
-        let h_start = h.new_start;
-        let h_end = h.new_start.saturating_add(h.new_count.max(1));
+        let (h_start, h_count) = if file.is_deleted || (h.new_count == 0 && h.old_count > 0) {
+            (h.old_start, h.old_count)
+        } else {
+            (h.new_start, h.new_count)
+        };
+        let h_end = h_start.saturating_add(h_count.saturating_sub(1));
         if line >= h_start && line <= h_end {
             0usize
         } else if line < h_start {
@@ -360,11 +455,14 @@ pub fn extract_snippet(
         }
     })?;
 
-    // Find matching line indices inside the hunk.
     let mut first_match: Option<usize> = None;
     let mut last_match: Option<usize> = None;
     for (idx, sl) in best_hunk.lines.iter().enumerate() {
-        let num = sl.new_line.or(sl.old_line);
+        let num = if file.is_deleted {
+            sl.old_line.or(sl.new_line)
+        } else {
+            sl.new_line.or(sl.old_line)
+        };
         if let Some(n) = num {
             if n >= line && n <= target_end {
                 if first_match.is_none() {
@@ -379,7 +477,10 @@ pub fn extract_snippet(
     let (slice_start, slice_end) = match (first_match, last_match) {
         (Some(f), Some(l)) => {
             let start = f.saturating_sub(radius);
-            let end = (l + radius + 1).min(best_hunk.lines.len());
+            let end = l
+                .saturating_add(radius)
+                .saturating_add(1)
+                .min(best_hunk.lines.len());
             if end - start > MAX_LINES {
                 (start, start + MAX_LINES)
             } else {
@@ -491,5 +592,39 @@ Binary files a/assets/logo.png and b/assets/logo.png differ
         let (head, truncated) = truncate_utf8(s, 2);
         assert!(truncated);
         assert_eq!(head, "h");
+    }
+
+    #[test]
+    fn handles_a_prefix_repo_dirs_mixed_quotes_octal_utf8_crlf_and_deleted_files() {
+        let diff = "diff --git a/a/foo.rs \"b/caf\\303\\251 file.rs\"\r\n\
+--- a/a/foo.rs\t2026-01-01\r\n\
++++ \"b/caf\\303\\251 file.rs\"\t2026-01-01\r\n\
+@@ -1,1 +1,1 @@\r\n\
+-old\r\n\
++new\r\n\
+diff --git a/dead.rs b/dead.rs\r\n\
+deleted file mode 100644\r\n\
+--- a/dead.rs\r\n\
++++ /dev/null\r\n\
+@@ -5,2 +0,0 @@\r\n\
+-gone1\r\n\
+-gone2\r\n";
+        let files = parse_unified_diff(diff);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].old_path.as_deref(), Some("a/foo.rs"));
+        assert_eq!(files[0].new_path, "café file.rs");
+        assert!(files[1].is_deleted);
+        assert!(parse_unified_diff("").is_empty());
+
+        // Extreme radius must not overflow
+        let snip = extract_snippet(&files, "café file.rs", 1, None, usize::MAX).expect("snip");
+        assert_eq!(snip.lines.len(), 2);
+
+        let del_snip = extract_snippet(&files, "dead.rs", 6, None, 2).expect("deleted snip");
+        assert!(del_snip.lines.iter().any(|l| l.text == "gone2"));
+
+        let (rendered, truncated) = render_filtered_diff(&files, 45);
+        assert!(truncated);
+        assert!(rendered.len() <= 45);
     }
 }
