@@ -214,6 +214,7 @@ pub struct RepoConfig {
     pub focus: Vec<String>,
     pub hints: Vec<String>,
     pub published: bool,
+    pub published_paths: Vec<String>,
 }
 
 impl Default for RepoConfig {
@@ -228,6 +229,7 @@ impl Default for RepoConfig {
             focus: Vec::new(),
             hints: Vec::new(),
             published: false,
+            published_paths: Vec::new(),
         }
     }
 }
@@ -296,9 +298,20 @@ pub fn parse_repo_config(raw: &str) -> Result<RepoConfig, String> {
                     active_section = None;
                 }
                 "published" => {
-                    cfg.published = parse_bool(unquote(val))
-                        .ok_or_else(|| format!(".pruenzli.yml:{line_no}: invalid bool '{val}'"))?;
-                    active_section = None;
+                    if val.is_empty() {
+                        active_section = Some("published".to_string());
+                    } else if let Some(b) = parse_bool(unquote(val)) {
+                        cfg.published = b;
+                        active_section = None;
+                    } else if val.starts_with('[') {
+                        cfg.published_paths = parse_inline_list(val);
+                        cfg.published = !cfg.published_paths.is_empty();
+                        active_section = None;
+                    } else {
+                        return Err(format!(
+                            ".pruenzli.yml:{line_no}: invalid published value '{val}' (expected bool or list of globs)"
+                        ));
+                    }
                 }
                 "facets" => {
                     if val.is_empty() {
@@ -382,6 +395,15 @@ pub fn parse_repo_config(raw: &str) -> Result<RepoConfig, String> {
             Some("hints") => {
                 if let Some(item) = trimmed.strip_prefix("- ") {
                     cfg.hints.push(unquote(item).to_string());
+                }
+            }
+            Some("published") => {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    let s = unquote(item).to_string();
+                    if !s.is_empty() {
+                        cfg.published_paths.push(s);
+                        cfg.published = true;
+                    }
                 }
             }
             Some("facet_routes") => {

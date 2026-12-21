@@ -57,8 +57,12 @@ jobs:
       - name: Unit & integration tests
         run: cargo test --workspace
 
-      - name: CLI smoke test
-        run: cargo run -p pruenzli-cli -- --help
+      - name: CLI smoke & dogfood dry-run
+        run: |
+          cargo run -p pruenzli-cli -- --help
+          cargo run -p pruenzli-cli -- --version
+          cargo run -p pruenzli-cli -- runners --repo . --json
+          cargo run -p pruenzli-cli -- review --repo . --base HEAD --dry-run
 
       - name: TUI smoke test
         run: cargo run -p pruenzli-tui -- --help
