@@ -2,16 +2,18 @@
 
 use crate::sanitize::{sanitize_single_line, sanitize_terminal_text, token_color};
 use crate::{App, LauncherField, ModalState};
+use pruenzli_core::diff::truncate_utf8;
 use pruenzli_core::highlight::{detect_language, highlight_line};
-use pruenzli_core::review::{
-    ChatRole, DiffLineKind, Finding, FindingStatus, Severity, VerdictKind,
-};
+use pruenzli_core::review::{ChatRole, DiffLineKind, FindingStatus, Severity, VerdictKind};
 use pruenzli_engine::github::PostMergeState;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
+
+/// Cap individual diff lines before token highlighting so minified bundles cannot stall frames.
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 512;
 
 pub fn draw(frame: &mut Frame<'_>, app: &App) {
     let outer = Layout::default()
@@ -95,10 +97,15 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
         ));
     }
 
+    let runner_label = app
+        .runner_filter
+        .as_deref()
+        .map(sanitize_single_line)
+        .unwrap_or_else(|| "all".to_string());
     let filters = format!(
         "Filters: facet={} | runner={} | consensus={} | settled={}",
         app.facet_filter.map_or("all", |f| f.as_str()),
-        app.runner_filter.as_deref().unwrap_or("all"),
+        runner_label,
         if app.consensus_only { "2+" } else { "all" },
         if app.show_settled { "shown" } else { "hidden" }
     );
@@ -324,22 +331,25 @@ fn draw_finding_detail(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 DiffLineKind::Meta => ("\\", Color::DarkGray),
             };
             let clean_text = sanitize_single_line(&sl.text);
+            let (bounded_text, was_cut) = truncate_utf8(&clean_text, MAX_HIGHLIGHT_LINE_BYTES);
             let mut spans = vec![Span::styled(
                 format!("{num} {prefix} "),
                 Style::default().fg(gutter_color),
             )];
-            for tok in highlight_line(lang, &clean_text) {
+            for tok in highlight_line(lang, bounded_text) {
                 let fg = match sl.kind {
                     DiffLineKind::Removed => Color::Red,
                     _ => token_color(tok.kind),
                 };
                 spans.push(Span::styled(tok.text.to_string(), Style::default().fg(fg)));
             }
+            if was_cut {
+                spans.push(Span::styled("...", Style::default().fg(Color::DarkGray)));
+            }
             lines.push(Line::from(spans));
         }
     }
 
-    // Show persisted per-finding chat history if present
     let chat_history = app.chat_for_finding(&finding.id);
     if !chat_history.is_empty() {
         lines.push(Line::from(""));
@@ -370,10 +380,13 @@ fn draw_finding_detail(frame: &mut Frame<'_>, area: Rect, app: &App) {
         }
     }
 
+    let max_scroll = lines.len().saturating_sub(1).min(u16::MAX as usize) as u16;
+    let clamped_scroll = app.detail_scroll.min(max_scroll);
+
     let para = Paragraph::new(lines)
         .block(block)
         .wrap(Wrap { trim: false })
-        .scroll((app.detail_scroll, 0));
+        .scroll((clamped_scroll, 0));
     frame.render_widget(para, area);
 }
 
@@ -423,11 +436,11 @@ fn draw_launcher_modal(frame: &mut Frame<'_>, form: &crate::LauncherForm, app: &
     } else {
         "[ ] disabled (Space to toggle)"
     };
-    let configured: Vec<&str> = app
+    let configured: Vec<String> = app
         .runner_catalog
         .iter()
         .filter(|r| r.configured)
-        .map(|r| r.id.as_str())
+        .map(|r| sanitize_single_line(&r.id))
         .collect();
 
     let lines = vec![
@@ -449,11 +462,7 @@ fn draw_launcher_modal(frame: &mut Frame<'_>, form: &crate::LauncherForm, app: &
         field_line(LauncherField::Bar, "Quality Bar", form.bar.as_str()),
         field_line(LauncherField::Facets, "Facets (csv)", &form.facets_csv),
         field_line(LauncherField::Runners, "Runners (csv)", &form.runners_csv),
-        field_line(
-            LauncherField::Routes,
-            "Facet Routes",
-            &form.routes_spec,
-        ),
+        field_line(LauncherField::Routes, "Facet Routes", &form.routes_spec),
         field_line(LauncherField::Hint, "Extra Hint", &form.extra_hint),
         field_line(
             LauncherField::AllowCustom,
@@ -480,62 +489,93 @@ fn draw_launcher_modal(frame: &mut Frame<'_>, form: &crate::LauncherForm, app: &
 }
 
 fn draw_chat_modal(frame: &mut Frame<'_>, chat: &crate::ChatModal, app: &App) {
-    let area = centered_rect(76, 65, frame.area());
+    let area = centered_rect(78, 72, frame.area());
     frame.render_widget(Clear, area);
-    let block = Block::default()
-        .title(" Per-Finding Chat (Tab: runner · Enter: send · Esc: close) ")
+    let outer_block = Block::default()
+        .title(" Per-Finding Chat (Tab: runner · Up/Down: scroll · Enter: send · Esc: close) ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Green));
+    let inner = outer_block.inner(area);
+    frame.render_widget(outer_block, area);
 
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("Runner: ", Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(
-                sanitize_single_line(&chat.runner_id),
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::raw("  (press Tab to cycle)"),
-        ]),
-        Line::from(""),
-    ];
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(4),
+            Constraint::Length(3),
+        ])
+        .split(inner);
 
-    for msg in app.chat_for_finding(&chat.finding_id) {
-        let who = match msg.role {
-            ChatRole::User => "You",
-            ChatRole::Assistant => msg.runner_id.as_deref().unwrap_or("Reviewer"),
-        };
-        lines.push(Line::from(Span::styled(
-            format!("{who}:"),
-            Style::default()
-                .fg(if msg.role == ChatRole::User {
-                    Color::Yellow
-                } else {
-                    Color::Green
-                })
-                .add_modifier(Modifier::BOLD),
+    let header = Line::from(vec![
+        Span::styled("Runner: ", Style::default().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            sanitize_single_line(&chat.runner_id),
+            Style::default().fg(Color::Cyan),
+        ),
+        Span::raw("  (Tab to cycle official runners)"),
+    ]);
+    frame.render_widget(Paragraph::new(header), chunks[0]);
+
+    let mut history_lines: Vec<Line<'_>> = Vec::new();
+    let history = app.chat_for_finding(&chat.finding_id);
+    if history.is_empty() {
+        history_lines.push(Line::from(Span::styled(
+            "Ask a follow-up question about this finding (e.g. 'Is this reachable?' or 'Show a minimal fix').",
+            Style::default().fg(Color::DarkGray),
         )));
-        for l in sanitize_terminal_text(&msg.content).lines() {
-            lines.push(Line::from(format!("  {l}")));
+    } else {
+        for msg in history {
+            let who = match msg.role {
+                ChatRole::User => "You".to_string(),
+                ChatRole::Assistant => {
+                    sanitize_single_line(msg.runner_id.as_deref().unwrap_or("Reviewer"))
+                }
+            };
+            history_lines.push(Line::from(Span::styled(
+                format!("{who}:"),
+                Style::default()
+                    .fg(if msg.role == ChatRole::User {
+                        Color::Yellow
+                    } else {
+                        Color::Green
+                    })
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for l in sanitize_terminal_text(&msg.content).lines() {
+                history_lines.push(Line::from(format!("  {l}")));
+            }
+            history_lines.push(Line::from(""));
         }
     }
 
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled(
-            "Question> ",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
+    let visible_rows = chunks[1].height as usize;
+    let total_rows = history_lines.len();
+    let max_scroll = total_rows
+        .saturating_sub(visible_rows)
+        .min(u16::MAX as usize) as u16;
+    // `scroll_from_bottom == 0` pins cleanly to the latest replies so replies are always visible.
+    let scroll_top = max_scroll.saturating_sub(chat.scroll_from_bottom.min(max_scroll));
+    frame.render_widget(
+        Paragraph::new(history_lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll_top, 0)),
+        chunks[1],
+    );
+
+    let input_block = Block::default()
+        .title(" Question ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+    let input_line = Line::from(vec![
         Span::raw(sanitize_single_line(&chat.input)),
         Span::styled("_", Style::default().fg(Color::Yellow)),
-    ]));
-
+    ]);
     frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
+        Paragraph::new(input_line)
+            .block(input_block)
             .wrap(Wrap { trim: false }),
-        area,
+        chunks[2],
     );
 }
 
@@ -558,6 +598,10 @@ fn draw_publish_modal(frame: &mut Frame<'_>, modal: &crate::PublishModal) {
             Span::raw(sanitize_single_line(&modal.pr_ref)),
             Span::styled("_", Style::default().fg(Color::Yellow)),
         ]),
+        Line::from(Span::styled(
+            format!("Repo: {}", sanitize_single_line(&modal.repo_dir)),
+            Style::default().fg(Color::DarkGray),
+        )),
         Line::from(Span::styled(
             "Press [Ctrl+S] to CONFIRM and publish this comment via `gh pr comment`, or [Esc] to cancel.",
             Style::default()
@@ -659,11 +703,14 @@ fn draw_post_merge_modal(frame: &mut Frame<'_>, modal: &crate::PostMergeModal) {
         }
     }
 
+    let max_scroll = lines.len().saturating_sub(1).min(u16::MAX as usize) as u16;
+    let clamped = modal.scroll.min(max_scroll);
+
     frame.render_widget(
         Paragraph::new(lines)
             .block(block)
             .wrap(Wrap { trim: false })
-            .scroll((modal.scroll, 0)),
+            .scroll((clamped, 0)),
         area,
     );
 }
@@ -751,6 +798,3 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         ])
         .split(vertical[1])[1]
 }
-
-#[allow(dead_code)]
-fn _finding_ref(_f: &Finding) {}
