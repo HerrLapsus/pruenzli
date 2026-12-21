@@ -400,7 +400,8 @@ pub async fn run_review(
             .await;
 
             let outcome = match exec {
-                Ok(raw) => decode_facet_response(&raw, slot.facet, &slot.runner),
+                Ok(raw) => decode_facet_response(&raw, slot.facet, &slot.runner)
+                    .map_err(|e| redact_secrets(&e)),
                 Err(err) => Err(redact_secrets(&err)),
             };
 

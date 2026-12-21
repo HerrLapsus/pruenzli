@@ -165,3 +165,46 @@ pub fn build_highlighted_snippet_job(snippet: &DiffHunkSnippet) -> egui::text::L
 
     job
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pruenzli_core::review::SnippetLine;
+
+    #[test]
+    fn snippet_job_highlights_tokens_and_truncates_utf8_safely() {
+        let long_utf8 = "let s = \"".to_string() + &"ü".repeat(400) + "\";";
+        let snippet = DiffHunkSnippet {
+            path: "src/main.rs".into(),
+            start_line: 10,
+            end_line: 12,
+            lines: vec![
+                SnippetLine {
+                    kind: DiffLineKind::Context,
+                    old_line: Some(10),
+                    new_line: Some(10),
+                    text: "fn demo() {".into(),
+                },
+                SnippetLine {
+                    kind: DiffLineKind::Added,
+                    old_line: None,
+                    new_line: Some(11),
+                    text: long_utf8,
+                },
+                SnippetLine {
+                    kind: DiffLineKind::Removed,
+                    old_line: Some(11),
+                    new_line: None,
+                    text: "    old_call();".into(),
+                },
+            ],
+        };
+
+        let job = build_highlighted_snippet_job(&snippet);
+        assert!(job.text.contains("  10   10   fn demo() {"));
+        assert!(job.text.contains("       11 + "));
+        assert!(job.text.contains("..."));
+        assert!(job.text.contains("  11      -     old_call();"));
+        assert!(job.sections.len() > 5);
+    }
+}

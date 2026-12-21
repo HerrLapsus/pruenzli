@@ -13,10 +13,28 @@ use crate::theme::{
 };
 use eframe::egui::{self, Color32, Frame, Margin, RichText, ScrollArea, Stroke};
 use pruenzli_core::render::format_finding_for_agent;
-use pruenzli_core::review::{ChatRole, Facet, Finding, FindingStatus, QualityBar, RunnerKind};
+use pruenzli_core::review::{ChatRole, Facet, FindingStatus, QualityBar, RunnerKind};
+use pruenzli_engine::proc::redact_secrets;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // SAFETY: Standard Win32 API call with documented ATTACH_PARENT_PROCESS constant.
+    // Returns 0 when launched without a parent console (e.g. Explorer double-click), which is safe.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_parent_console() {}
 
 #[derive(Debug, PartialEq, Eq)]
 enum GuiCliCmd {
@@ -60,9 +78,20 @@ fn parse_gui_args(args: &[String]) -> Result<GuiCliCmd, String> {
     Ok(GuiCliCmd::Run { repo, base })
 }
 
-struct CachedSnippet {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnippetCacheKey {
+    repo_epoch: u64,
+    review_id: String,
     finding_id: String,
-    job: egui::text::LayoutJob,
+    path: String,
+    start_line: usize,
+    end_line: usize,
+    dpi_bits: u32,
+}
+
+struct CachedSnippet {
+    key: SnippetCacheKey,
+    galley: Arc<egui::Galley>,
 }
 
 struct PruenzliGuiApp {
@@ -73,13 +102,15 @@ struct PruenzliGuiApp {
 
 impl eframe::App for PruenzliGuiApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Drop channels/state first so background store worker drains cleanly, then shut down Tokio.
+        // Close the store channel first so the blocking store worker flushes and exits cleanly,
+        // preventing Tokio shutdown from stalling until the timeout.
+        self.state.shutdown_store();
         if let Some(rt) = self.rt.take() {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.state.drain_messages();
 
         // Top Bar: Brand, Native Folder Picker + Repo Path, Review History, Post-Merge, + New Review
@@ -101,11 +132,17 @@ impl eframe::App for PruenzliGuiApp {
                     ui.separator();
 
                     if ui
-                        .button("Browse…")
+                        .add_enabled(!self.state.folder_picker_open, egui::Button::new("Browse…"))
                         .on_hover_text("Pick a local Git repository folder")
                         .clicked()
                     {
-                        self.state.trigger_folder_picker();
+                        let mut dialog = rfd::AsyncFileDialog::new()
+                            .set_title("Select Git Repository")
+                            .set_parent(frame);
+                        if let Some(dir) = &self.state.verified_repo_dir {
+                            dialog = dialog.set_directory(dir);
+                        }
+                        self.state.spawn_folder_picker_fut(dialog.pick_folder());
                     }
 
                     let repo_edit = ui.add(
@@ -115,7 +152,8 @@ impl eframe::App for PruenzliGuiApp {
                     );
                     let enter_pressed =
                         repo_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if enter_pressed || ui.button("Open").clicked() {
+                    let open_clicked = ui.button("Open").clicked();
+                    if enter_pressed || open_clicked {
                         let target = self.state.repo_input.trim().to_string();
                         if !target.is_empty() {
                             self.state.trigger_repo_load(Some(target));
@@ -174,6 +212,14 @@ impl eframe::App for PruenzliGuiApp {
                                 }
                                 if let Some(idx) = picked {
                                     self.state.active_review_idx = idx;
+                                    if let Some(active_rf) = &self.state.runner_filter {
+                                        let valid = self.state.active_review().is_some_and(|r| {
+                                            r.runners.iter().any(|x| x == active_rf)
+                                        });
+                                        if !valid {
+                                            self.state.runner_filter = None;
+                                        }
+                                    }
                                     self.state.sync_selection();
                                 }
                             });
@@ -361,89 +407,97 @@ impl PruenzliGuiApp {
         });
         ui.separator();
 
-        let visible: Vec<Finding> = self.state.visible_findings().into_iter().cloned().collect();
-        if visible.is_empty() {
-            ui.add_space(16.0);
-            if self.state.active_review().is_some() {
-                ui.label(RichText::new("No findings match the current filters.").color(TEXT_MUTED));
-            } else {
-                ui.label(
-                    RichText::new("No review loaded for this repository yet.\nClick '+ New Review' above to launch a parallel multi-facet review.")
-                        .color(TEXT_MUTED),
-                );
+        let mut clicked_id: Option<String> = None;
+        {
+            let visible = self.state.visible_findings();
+            if visible.is_empty() {
+                ui.add_space(16.0);
+                if self.state.active_review().is_some() {
+                    ui.label(
+                        RichText::new("No findings match the current filters.").color(TEXT_MUTED),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("No review loaded for this repository yet.\nClick '+ New Review' above to launch a parallel multi-facet review.")
+                            .color(TEXT_MUTED),
+                    );
+                }
+                return;
             }
-            return;
-        }
 
-        let selected_id = self.state.selected_finding().map(|f| f.id.clone());
-        ScrollArea::vertical()
-            .id_salt("findings_list_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for finding in &visible {
-                    let is_selected = selected_id.as_deref() == Some(finding.id.as_str());
-                    let bg = if is_selected {
-                        Color32::from_rgb(35, 52, 78)
-                    } else {
-                        BG_CARD
-                    };
-                    let stroke = if is_selected {
-                        Stroke::new(1.5_f32, ACCENT_CYAN)
-                    } else {
-                        Stroke::new(1.0_f32, BORDER_SUBTLE)
-                    };
-                    let resp = Frame::default()
-                        .fill(bg)
-                        .stroke(stroke)
-                        .corner_radius(6.0)
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(finding.severity.badge())
-                                        .strong()
-                                        .small()
-                                        .color(severity_color(finding.severity)),
-                                );
-                                ui.label(
-                                    RichText::new(finding.facet.as_str())
-                                        .small()
-                                        .color(ACCENT_CYAN),
-                                );
-                                if finding.agreement_count > 1 {
+            let selected_id = self.state.selected_finding().map(|f| f.id.as_str());
+            ScrollArea::vertical()
+                .id_salt("findings_list_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for finding in &visible {
+                        let is_selected = selected_id == Some(finding.id.as_str());
+                        let bg = if is_selected {
+                            Color32::from_rgb(35, 52, 78)
+                        } else {
+                            BG_CARD
+                        };
+                        let stroke = if is_selected {
+                            Stroke::new(1.5_f32, ACCENT_CYAN)
+                        } else {
+                            Stroke::new(1.0_f32, BORDER_SUBTLE)
+                        };
+                        let resp = Frame::default()
+                            .fill(bg)
+                            .stroke(stroke)
+                            .corner_radius(6.0)
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
-                                        RichText::new(format!("x{}", finding.agreement_count))
+                                        RichText::new(finding.severity.badge())
                                             .strong()
                                             .small()
-                                            .color(Color32::from_rgb(132, 232, 168)),
+                                            .color(severity_color(finding.severity)),
                                     );
-                                }
-                                if finding.status != FindingStatus::Open {
                                     ui.label(
-                                        RichText::new(finding.status.as_str().to_uppercase())
+                                        RichText::new(finding.facet.as_str())
                                             .small()
-                                            .color(status_color(finding.status)),
+                                            .color(ACCENT_CYAN),
                                     );
-                                }
-                            });
-                            ui.label(RichText::new(&finding.title).strong());
-                            ui.label(
-                                RichText::new(finding.location_label())
-                                    .small()
-                                    .monospace()
-                                    .color(TEXT_MUTED),
-                            );
-                        })
-                        .response
-                        .interact(egui::Sense::click());
+                                    if finding.agreement_count > 1 {
+                                        ui.label(
+                                            RichText::new(format!("x{}", finding.agreement_count))
+                                                .strong()
+                                                .small()
+                                                .color(Color32::from_rgb(132, 232, 168)),
+                                        );
+                                    }
+                                    if finding.status != FindingStatus::Open {
+                                        ui.label(
+                                            RichText::new(finding.status.as_str().to_uppercase())
+                                                .small()
+                                                .color(status_color(finding.status)),
+                                        );
+                                    }
+                                });
+                                ui.label(RichText::new(&finding.title).strong());
+                                ui.label(
+                                    RichText::new(finding.location_label())
+                                        .small()
+                                        .monospace()
+                                        .color(TEXT_MUTED),
+                                );
+                            })
+                            .response
+                            .interact(egui::Sense::click());
 
-                    if resp.clicked() {
-                        self.state.selected_finding_id = Some(finding.id.clone());
+                        if resp.clicked() {
+                            clicked_id = Some(finding.id.clone());
+                        }
+                        ui.add_space(4.0);
                     }
-                    ui.add_space(4.0);
-                }
-            });
+                });
+        }
+        if let Some(id) = clicked_id {
+            self.state.selected_finding_id = Some(id);
+        }
     }
 
     fn render_detail_workbench(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
@@ -499,61 +553,64 @@ impl PruenzliGuiApp {
                 ui.add_space(8.0);
 
                 // Interactive Action Bar: Status Triage + $EDITOR + Copy for Agent + Publish to PR
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .selectable_label(finding.status == FindingStatus::Accepted, "Accept")
-                        .clicked()
-                    {
-                        self.state
-                            .set_finding_status(&finding.id, FindingStatus::Accepted);
-                    }
-                    if ui
-                        .selectable_label(finding.status == FindingStatus::Dismissed, "Dismiss")
-                        .clicked()
-                    {
-                        self.state
-                            .set_finding_status(&finding.id, FindingStatus::Dismissed);
-                    }
-                    if ui
-                        .selectable_label(finding.status == FindingStatus::Fixed, "Mark Fixed")
-                        .clicked()
-                    {
-                        self.state
-                            .set_finding_status(&finding.id, FindingStatus::Fixed);
-                    }
-                    if finding.status != FindingStatus::Open && ui.button("Reopen").clicked() {
-                        self.state
-                            .set_finding_status(&finding.id, FindingStatus::Open);
-                    }
-
-                    ui.separator();
-
-                    if let Some(rel_path) = &finding.path {
+                let actions_enabled = !self.state.repo_loading;
+                ui.add_enabled_ui(actions_enabled, |ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
-                            .button("Open in $EDITOR")
-                            .on_hover_text("Jump directly to file:line in $VISUAL / $EDITOR")
+                            .selectable_label(finding.status == FindingStatus::Accepted, "Accept")
                             .clicked()
                         {
                             self.state
-                                .trigger_open_in_editor(rel_path.clone(), finding.line);
+                                .set_finding_status(&finding.id, FindingStatus::Accepted);
                         }
-                    }
+                        if ui
+                            .selectable_label(finding.status == FindingStatus::Dismissed, "Dismiss")
+                            .clicked()
+                        {
+                            self.state
+                                .set_finding_status(&finding.id, FindingStatus::Dismissed);
+                        }
+                        if ui
+                            .selectable_label(finding.status == FindingStatus::Fixed, "Mark Fixed")
+                            .clicked()
+                        {
+                            self.state
+                                .set_finding_status(&finding.id, FindingStatus::Fixed);
+                        }
+                        if finding.status != FindingStatus::Open && ui.button("Reopen").clicked() {
+                            self.state
+                                .set_finding_status(&finding.id, FindingStatus::Open);
+                        }
 
-                    if ui.button("Copy for Agent").clicked() {
-                        let repo_dir = self.state.active_review_repo_dir();
-                        let text = format_finding_for_agent(&finding, Some(&repo_dir));
-                        ctx.copy_text(text);
-                        self.state.status_message =
-                            format!("Copied finding '{}' prompt to clipboard.", finding.id);
-                    }
+                        ui.separator();
 
-                    if ui
-                        .button("Publish to PR…")
-                        .on_hover_text("Review and confirm before posting to GitHub PR")
-                        .clicked()
-                    {
-                        self.state.open_publish_dialog(&finding);
-                    }
+                        if let Some(rel_path) = &finding.path {
+                            if ui
+                                .button("Open in $EDITOR")
+                                .on_hover_text("Jump directly to file:line in $VISUAL / $EDITOR")
+                                .clicked()
+                            {
+                                self.state
+                                    .trigger_open_in_editor(rel_path.clone(), finding.line);
+                            }
+                        }
+
+                        if ui.button("Copy for Agent").clicked() {
+                            let repo_dir = self.state.active_review_repo_dir();
+                            let text = format_finding_for_agent(&finding, Some(&repo_dir));
+                            ctx.copy_text(text);
+                            self.state.status_message =
+                                format!("Copied finding '{}' prompt to clipboard.", finding.id);
+                        }
+
+                        if ui
+                            .button("Publish to PR…")
+                            .on_hover_text("Review and confirm before posting to GitHub PR")
+                            .clicked()
+                        {
+                            self.state.open_publish_dialog(&finding);
+                        }
+                    });
                 });
 
                 ui.add_space(8.0);
@@ -595,16 +652,21 @@ impl PruenzliGuiApp {
                     );
                     ui.add_space(4.0);
 
-                    let needs_rebuild = self
-                        .snippet_cache
-                        .as_ref()
-                        .is_none_or(|c| c.finding_id != finding.id);
-                    if needs_rebuild {
-                        self.snippet_cache = Some(CachedSnippet {
-                            finding_id: finding.id.clone(),
-                            job: build_highlighted_snippet_job(snippet),
-                        });
-                    }
+                    let active_review_id = self
+                        .state
+                        .active_review()
+                        .map(|r| r.id.as_str())
+                        .unwrap_or("");
+                    let cache_key = SnippetCacheKey {
+                        repo_epoch: self.state.repo_epoch,
+                        review_id: active_review_id.to_string(),
+                        finding_id: finding.id.clone(),
+                        path: snippet.path.clone(),
+                        start_line: snippet.start_line,
+                        end_line: snippet.end_line,
+                        dpi_bits: ctx.pixels_per_point().to_bits(),
+                    };
+                    let galley = self.cached_snippet_galley(ctx, cache_key, snippet);
 
                     Frame::default()
                         .fill(BG_CODE)
@@ -616,9 +678,7 @@ impl PruenzliGuiApp {
                             ScrollArea::horizontal()
                                 .id_salt("inline_hunk_hscroll")
                                 .show(ui, |ui| {
-                                    if let Some(cached) = &self.snippet_cache {
-                                        ui.label(cached.job.clone());
-                                    }
+                                    ui.label(galley);
                                 });
                         });
                 }
@@ -655,51 +715,57 @@ impl PruenzliGuiApp {
                 });
                 ui.add_space(6.0);
 
-                let history = self.state.chat_for_finding(&finding.id).to_vec();
-                if history.is_empty() {
-                    ui.label(
-                        RichText::new("Ask a follow-up question about this finding (e.g. 'Is this reachable on Windows?' or 'Write a minimal patch').")
-                            .small()
-                            .color(TEXT_MUTED),
-                    );
-                } else {
-                    for msg in &history {
-                        let (who, border) = match msg.role {
-                            ChatRole::User => (
-                                "You".to_string(),
-                                Color32::from_rgb(76, 132, 196),
-                            ),
-                            ChatRole::Assistant => (
-                                msg.runner_id
-                                    .clone()
-                                    .unwrap_or_else(|| "Reviewer".to_string()),
-                                Color32::from_rgb(66, 148, 98),
-                            ),
-                        };
-                        Frame::default()
-                            .fill(BG_CARD)
-                            .stroke(Stroke::new(1.0_f32, border))
-                            .corner_radius(6.0)
-                            .inner_margin(Margin::same(8))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(RichText::new(who).strong().small().color(border));
-                                ui.label(&msg.content);
-                            });
-                        ui.add_space(4.0);
+                {
+                    let history = self.state.chat_for_finding(&finding.id);
+                    if history.is_empty() {
+                        ui.label(
+                            RichText::new("Ask a follow-up question about this finding (e.g. 'Is this reachable on Windows?' or 'Write a minimal patch').")
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
+                    } else {
+                        for msg in history {
+                            let (who, border) = match msg.role {
+                                ChatRole::User => ("You", Color32::from_rgb(76, 132, 196)),
+                                ChatRole::Assistant => (
+                                    msg.runner_id.as_deref().unwrap_or("Reviewer"),
+                                    Color32::from_rgb(66, 148, 98),
+                                ),
+                            };
+                            Frame::default()
+                                .fill(BG_CARD)
+                                .stroke(Stroke::new(1.0_f32, border))
+                                .corner_radius(6.0)
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(RichText::new(who).strong().small().color(border));
+                                    ui.label(&msg.content);
+                                });
+                            ui.add_space(4.0);
+                        }
                     }
                 }
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let edit = ui.add(
+                    let edit = ui.add_enabled(
+                        !self.state.repo_loading && !self.state.chat_sending,
                         egui::TextEdit::singleline(&mut self.state.chat_input)
                             .desired_width((ui.available_width() - 80.0).max(160.0))
                             .hint_text("Ask a question about this finding…"),
                     );
-                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter = edit.lost_focus()
+                        && ui.input(|i| {
+                            i.key_pressed(egui::Key::Enter)
+                                && !i.modifiers.shift
+                                && !i.modifiers.ctrl
+                                && !i.modifiers.alt
+                        });
                     let ask_btn = ui.add_enabled(
-                        !self.state.chat_sending && !self.state.chat_input.trim().is_empty(),
+                        !self.state.repo_loading
+                            && !self.state.chat_sending
+                            && !self.state.chat_input.trim().is_empty(),
                         egui::Button::new(if self.state.chat_sending {
                             "Asking…"
                         } else {
@@ -746,7 +812,7 @@ impl PruenzliGuiApp {
                         "! {}/{}: {}",
                         fail.facet.as_str(),
                         fail.runner_id,
-                        fail.error
+                        redact_secrets(&fail.error)
                     ));
                 }
             }
@@ -912,6 +978,11 @@ impl PruenzliGuiApp {
                             );
                         }
 
+                        if let Some(err) = &self.state.launcher.error {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(err).color(Color32::from_rgb(255, 106, 112)));
+                        }
+
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             ui.label(
@@ -923,14 +994,19 @@ impl PruenzliGuiApp {
                                 .color(TEXT_MUTED),
                             );
                             if !self.state.settled_ids.is_empty()
-                                && ui.small_button("Clear Settled").clicked()
+                                && ui
+                                    .add_enabled(
+                                        !self.state.repo_loading,
+                                        egui::Button::new("Clear Settled").small(),
+                                    )
+                                    .clicked()
                             {
                                 clear_settled_clicked = true;
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
                                     .add_enabled(
-                                        !self.state.review_running,
+                                        !self.state.review_running && !self.state.repo_loading,
                                         egui::Button::new(
                                             RichText::new("Run Parallel Review").strong(),
                                         ),
@@ -969,18 +1045,17 @@ impl PruenzliGuiApp {
                             .desired_width(280.0),
                     );
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if enter
-                        || ui
-                            .add_enabled(
-                                !self.state.post_merge.loading,
-                                egui::Button::new(if self.state.post_merge.loading {
-                                    "Checking…"
-                                } else {
-                                    "Check CI"
-                                }),
-                            )
-                            .clicked()
-                    {
+                    let btn_clicked = ui
+                        .add_enabled(
+                            !self.state.post_merge.loading && !self.state.repo_loading,
+                            egui::Button::new(if self.state.post_merge.loading {
+                                "Checking…"
+                            } else {
+                                "Check CI"
+                            }),
+                        )
+                        .clicked();
+                    if enter || btn_clicked {
                         run_check = true;
                     }
                 });
@@ -1057,11 +1132,16 @@ impl PruenzliGuiApp {
                     );
                     ui.horizontal(|ui| {
                         ui.label("Target PR (# or URL):");
-                        ui.add(
+                        let pr_resp = ui.add_enabled(
+                            !dlg.publishing,
                             egui::TextEdit::singleline(&mut dlg.pr_ref)
                                 .desired_width(340.0)
                                 .hint_text("e.g. 42 or https://github.com/owner/repo/pull/42"),
                         );
+                        if pr_resp.changed() {
+                            dlg.confirmed = false;
+                            dlg.error = None;
+                        }
                     });
                     ui.add_space(6.0);
                     ui.label(RichText::new("Formatted Comment Preview:").strong());
@@ -1075,18 +1155,27 @@ impl PruenzliGuiApp {
                             });
                         });
                     ui.add_space(8.0);
-                    ui.checkbox(
-                        &mut dlg.confirmed,
-                        "I confirm publishing this comment to the GitHub Pull Request via `gh`",
+                    ui.add_enabled(
+                        !dlg.publishing,
+                        egui::Checkbox::new(
+                            &mut dlg.confirmed,
+                            "I confirm publishing this comment to the GitHub Pull Request via `gh`",
+                        ),
                     );
+                    if let Some(err) = &dlg.error {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(err).color(Color32::from_rgb(255, 106, 112)));
+                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
                             close = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let can_send =
-                                dlg.confirmed && !dlg.publishing && !dlg.pr_ref.trim().is_empty();
+                            let can_send = dlg.confirmed
+                                && !dlg.publishing
+                                && !self.state.repo_loading
+                                && !dlg.pr_ref.trim().is_empty();
                             if ui
                                 .add_enabled(
                                     can_send,
@@ -1114,6 +1203,26 @@ impl PruenzliGuiApp {
             self.state.confirm_and_publish();
         }
     }
+
+    fn cached_snippet_galley(
+        &mut self,
+        ctx: &egui::Context,
+        key: SnippetCacheKey,
+        snippet: &pruenzli_core::review::DiffHunkSnippet,
+    ) -> Arc<egui::Galley> {
+        if let Some(cached) = &self.snippet_cache {
+            if cached.key == key {
+                return Arc::clone(&cached.galley);
+            }
+        }
+        let job = build_highlighted_snippet_job(snippet);
+        let galley = ctx.fonts(|f| f.layout_job(job));
+        self.snippet_cache = Some(CachedSnippet {
+            key,
+            galley: Arc::clone(&galley),
+        });
+        galley
+    }
 }
 
 fn main() -> ExitCode {
@@ -1121,13 +1230,18 @@ fn main() -> ExitCode {
     let cmd = match parse_gui_args(&args) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("error: {err}\nRun `pruenzli-gui --help` for usage.");
+            attach_parent_console();
+            eprintln!(
+                "error: {}\nRun `pruenzli-gui --help` for usage.",
+                redact_secrets(&err)
+            );
             return ExitCode::from(1);
         }
     };
 
     match cmd {
         GuiCliCmd::Help => {
+            attach_parent_console();
             println!(
                 "pruenzli-gui {} — Standalone pure-Rust Desktop GUI\n\nUSAGE:\n  pruenzli-gui [--repo <dir>] [--base <ref>]",
                 pruenzli_core::APP_VERSION
@@ -1135,6 +1249,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         GuiCliCmd::Version => {
+            attach_parent_console();
             println!("pruenzli-gui {}", pruenzli_core::APP_VERSION);
             return ExitCode::SUCCESS;
         }
@@ -1145,7 +1260,11 @@ fn main() -> ExitCode {
             {
                 Ok(r) => r,
                 Err(err) => {
-                    eprintln!("error: failed starting Tokio runtime: {err}");
+                    attach_parent_console();
+                    eprintln!(
+                        "error: failed starting Tokio runtime: {}",
+                        redact_secrets(&err.to_string())
+                    );
                     return ExitCode::from(1);
                 }
             };
@@ -1178,7 +1297,11 @@ fn main() -> ExitCode {
             );
 
             if let Err(err) = run_res {
-                eprintln!("error: failed launching GUI window: {err}");
+                attach_parent_console();
+                eprintln!(
+                    "error: failed launching GUI window: {}",
+                    redact_secrets(&err.to_string())
+                );
                 return ExitCode::from(1);
             }
         }
@@ -1190,6 +1313,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pruenzli_core::review::{DiffHunkSnippet, DiffLineKind, SnippetLine};
 
     #[test]
     fn parses_gui_cli_flags() {
@@ -1212,5 +1336,73 @@ mod tests {
             }
         );
         assert!(parse_gui_args(&["--repo".into(), "--base".into()]).is_err());
+    }
+
+    #[test]
+    fn snippet_cache_invalidates_across_reviews_with_same_finding_id() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = GuiState::new_detached("/tmp/r".into(), rt.handle().clone());
+        let mut app = PruenzliGuiApp {
+            state,
+            snippet_cache: None,
+            rt: None,
+        };
+
+        let s1 = DiffHunkSnippet {
+            path: "src/lib.rs".into(),
+            start_line: 1,
+            end_line: 2,
+            lines: vec![SnippetLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(1),
+                text: "let old_v = 1;".into(),
+            }],
+        };
+        let s2 = DiffHunkSnippet {
+            path: "src/lib.rs".into(),
+            start_line: 1,
+            end_line: 2,
+            lines: vec![SnippetLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(1),
+                text: "let new_v = 2;".into(),
+            }],
+        };
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            let k1 = SnippetCacheKey {
+                repo_epoch: 1,
+                review_id: "rev-1".into(),
+                finding_id: "f-same".into(),
+                path: s1.path.clone(),
+                start_line: s1.start_line,
+                end_line: s1.end_line,
+                dpi_bits: ctx.pixels_per_point().to_bits(),
+            };
+            let g1 = app.cached_snippet_galley(ctx, k1.clone(), &s1);
+            let g1_again = app.cached_snippet_galley(ctx, k1, &s1);
+            assert!(Arc::ptr_eq(&g1, &g1_again));
+            assert!(g1.text().contains("old_v"));
+
+            let k2 = SnippetCacheKey {
+                repo_epoch: 1,
+                review_id: "rev-2".into(),
+                finding_id: "f-same".into(),
+                path: s2.path.clone(),
+                start_line: s2.start_line,
+                end_line: s2.end_line,
+                dpi_bits: ctx.pixels_per_point().to_bits(),
+            };
+            let g2 = app.cached_snippet_galley(ctx, k2, &s2);
+            assert!(!Arc::ptr_eq(&g1, &g2));
+            assert!(g2.text().contains("new_v"));
+        });
     }
 }
