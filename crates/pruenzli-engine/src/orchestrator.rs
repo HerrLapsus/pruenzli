@@ -7,6 +7,7 @@ use crate::git::{
 use crate::github::{load_pr, parse_pr_url};
 use crate::proc::redact_secrets;
 use crate::runner::{discover_runner_catalog, execute_prompt};
+use crate::store::ensure_neutral_cwd;
 use pruenzli_core::codec::{decode_facet_response, DecodedFacetOutput};
 use pruenzli_core::config::{
     parse_runner_spec, resolve_execution_plan, CustomRunnerConfig, RepoConfig,
@@ -142,22 +143,24 @@ async fn prepare_review(req: &ReviewRequest) -> Result<PreparedReview, String> {
         })?;
         let (canonical_url, _, _) = parse_pr_url(raw_pr)?;
         let need_auto_runner = req.runners.is_empty();
-        let auto_runner = if need_auto_runner {
-            tokio::task::spawn_blocking(move || {
+        let (neutral_cwd, auto_runner) = tokio::task::spawn_blocking(move || {
+            let cwd = ensure_neutral_cwd()?;
+            let auto = if need_auto_runner {
                 discover_runner_catalog(&[])
                     .into_iter()
                     .find(|c| {
                         c.configured && c.kind != pruenzli_core::review::RunnerKind::CustomCli
                     })
                     .map(|c| c.id)
-            })
-            .await
-            .map_err(|e| format!("runner discovery task failed: {e}"))?
-        } else {
-            None
-        };
+            } else {
+                None
+            };
+            Ok::<_, String>((cwd, auto))
+        })
+        .await
+        .map_err(|e| format!("runner discovery task failed: {e}"))??;
         (
-            std::env::temp_dir(),
+            neutral_cwd,
             RepoConfig::default(),
             Vec::new(),
             auto_runner,
@@ -222,15 +225,14 @@ async fn prepare_review(req: &ReviewRequest) -> Result<PreparedReview, String> {
 
     let (raw_diff, raw_truncated, target, pr_title, pr_body) = if let Some(url) = remote_pr_url {
         let loaded = load_pr(std::path::Path::new(""), &url, req.timeout_secs).await?;
+        let canonical_pr_url = parse_pr_url(&loaded.meta.url)
+            .map(|(c, _, _)| c)
+            .unwrap_or(url);
         let target = ReviewTarget {
             repo_dir: String::new(),
             base_ref: loaded.meta.base_ref.clone(),
             pr_number: Some(loaded.meta.number),
-            pr_url: Some(if loaded.meta.url.trim().is_empty() {
-                url
-            } else {
-                loaded.meta.url.clone()
-            }),
+            pr_url: Some(canonical_pr_url),
             pr_title: Some(loaded.meta.title.clone()),
             head_sha: Some(loaded.meta.head_sha.clone()),
             committed_only: true,
@@ -244,11 +246,12 @@ async fn prepare_review(req: &ReviewRequest) -> Result<PreparedReview, String> {
         )
     } else if let Some(pr_ref) = &req.pr_ref {
         let loaded = load_pr(&repo_root, pr_ref, req.timeout_secs).await?;
+        let canonical_pr_url = parse_pr_url(&loaded.meta.url).map(|(c, _, _)| c).ok();
         let target = ReviewTarget {
             repo_dir: repo_root.to_string_lossy().into_owned(),
             base_ref: loaded.meta.base_ref.clone(),
             pr_number: Some(loaded.meta.number),
-            pr_url: Some(loaded.meta.url.clone()),
+            pr_url: canonical_pr_url,
             pr_title: Some(loaded.meta.title.clone()),
             head_sha: Some(loaded.meta.head_sha.clone()),
             committed_only: true,
@@ -391,6 +394,7 @@ pub async fn run_review(
     let shared_pr_body = Arc::new(prepared.pr_body);
     let timeout_secs = req.timeout_secs.clamp(5, 3600);
     let allow_custom = req.allow_custom_runners && !prepared.remote_url_only;
+    let is_git_repo = !prepared.remote_url_only;
     let context_budget = req.context_budget_bytes.min(200_000);
     let bar = prepared.bar;
 
@@ -454,6 +458,7 @@ pub async fn run_review(
                 &repo_ref,
                 &custom_ref,
                 allow_custom,
+                is_git_repo,
                 timeout_secs,
             )
             .await;
@@ -607,7 +612,10 @@ pub async fn chat_about_finding(
     let repo_raw = review.target.repo_dir.clone();
     let remote_url_only = repo_raw.trim().is_empty();
     let (repo_dir, cfg, context_docs) = if remote_url_only {
-        (std::env::temp_dir(), RepoConfig::default(), Vec::new())
+        let neutral = tokio::task::spawn_blocking(ensure_neutral_cwd)
+            .await
+            .map_err(|e| format!("neutral cwd task failed: {e}"))??;
+        (neutral, RepoConfig::default(), Vec::new())
     } else {
         tokio::task::spawn_blocking(move || {
             let dir = validate_repo_dir(&repo_raw)?;
@@ -628,6 +636,7 @@ pub async fn chat_about_finding(
         &repo_dir,
         &cfg.custom_runners,
         allow_custom_runners && !remote_url_only,
+        !remote_url_only,
         timeout_secs.clamp(5, 600),
     )
     .await?;
@@ -666,5 +675,59 @@ mod tests {
         };
         let err = run_dry_run(&req_bare_num).await.unwrap_err();
         assert!(err.contains("invalid PR URL"));
+    }
+
+    #[tokio::test]
+    async fn url_only_chat_blocks_custom_runners() {
+        let rev = ReviewResult {
+            id: "rev-remote".into(),
+            created_at_unix: 1,
+            target: ReviewTarget {
+                repo_dir: String::new(),
+                base_ref: "main".into(),
+                pr_number: Some(10),
+                pr_url: Some("https://github.com/HerrLapsus/pruenzli/pull/10".into()),
+                pr_title: None,
+                head_sha: None,
+                committed_only: true,
+            },
+            bar: QualityBar::Standard,
+            verdict: pruenzli_core::review::BarVerdict {
+                kind: pruenzli_core::review::VerdictKind::Ready,
+                reason: "ok".into(),
+                blocking_count: 0,
+                failed_tasks: 0,
+            },
+            facets: vec![Facet::Security],
+            runners: vec!["claude".into()],
+            execution_plan: vec![],
+            findings: vec![Finding {
+                id: "f-1".into(),
+                facet: Facet::Security,
+                severity: pruenzli_core::review::Severity::High,
+                impact: pruenzli_core::review::RiskLevel::High,
+                likelihood: pruenzli_core::review::RiskLevel::Medium,
+                title: "t".into(),
+                body: "b".into(),
+                path: None,
+                line: None,
+                end_line: None,
+                suggestion: None,
+                snippet: None,
+                sources: vec![],
+                agreement_count: 1,
+                status: pruenzli_core::review::FindingStatus::Open,
+            }],
+            takeaways: vec![],
+            hint_answers: vec![],
+            failures: vec![],
+            settled_ids: vec![],
+            diff_files_count: 1,
+            diff_truncated: false,
+        };
+        let err = chat_about_finding(&rev, "f-1", "custom:evil", &[], "hello?", true, 10)
+            .await
+            .unwrap_err();
+        assert!(err.contains("custom") || err.contains("unknown"));
     }
 }

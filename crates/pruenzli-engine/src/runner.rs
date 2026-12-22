@@ -203,6 +203,9 @@ pub fn validate_compat_base_url(raw: &str) -> Result<String, String> {
 }
 
 /// Execute `(system_prompt, user_prompt)` against the selected ToS-compliant runner.
+/// When `is_git_repo` is `false` (URL-only remote PR review), CLIs like Codex run with
+/// `--skip-git-repo-check` inside a private empty working directory.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_prompt(
     runner: &RunnerSpec,
     system_prompt: &str,
@@ -210,6 +213,7 @@ pub async fn execute_prompt(
     repo_dir: &Path,
     custom_runners: &[CustomRunnerConfig],
     allow_custom_runners: bool,
+    is_git_repo: bool,
     timeout_secs: u64,
 ) -> Result<String, String> {
     if let Some(model) = &runner.model {
@@ -221,7 +225,15 @@ pub async fn execute_prompt(
             run_claude_cli(runner, system_prompt, user_prompt, repo_dir, timeout_secs).await
         }
         RunnerKind::Codex => {
-            run_codex_cli(runner, system_prompt, user_prompt, repo_dir, timeout_secs).await
+            run_codex_cli(
+                runner,
+                system_prompt,
+                user_prompt,
+                repo_dir,
+                is_git_repo,
+                timeout_secs,
+            )
+            .await
         }
         RunnerKind::GeminiCli => {
             run_gemini_cli(runner, system_prompt, user_prompt, repo_dir, timeout_secs).await
@@ -267,19 +279,39 @@ pub async fn execute_prompt(
     res.map_err(|e| redact_secrets(&e))
 }
 
-/// Maximum stdout bytes echoed when a CLI exits non-zero with empty stderr.
-const MAX_CLI_ERROR_STDOUT_BYTES: usize = 512;
+/// Maximum bytes shown in a CLI failure message (after redaction).
+const MAX_CLI_ERROR_DISPLAY_BYTES: usize = 512;
+/// Lookahead window redacted before truncating to `MAX_CLI_ERROR_DISPLAY_BYTES` so secrets
+/// straddling byte 512 are always scrubbed while keeping redaction O(1) bounded.
+const MAX_CLI_ERROR_REDACT_WINDOW_BYTES: usize = 4096;
+
+pub(crate) fn redact_and_bound_cli_detail(raw: &str) -> String {
+    let (window, window_cut) = truncate_utf8(raw.trim(), MAX_CLI_ERROR_REDACT_WINDOW_BYTES);
+    let redacted = redact_secrets(window);
+    let (bounded, display_cut) = truncate_utf8(&redacted, MAX_CLI_ERROR_DISPLAY_BYTES);
+    if window_cut || display_cut {
+        format!("{bounded}...")
+    } else {
+        bounded.to_string()
+    }
+}
 
 fn format_cli_failure(label: &str, out: &ProcOutput) -> String {
     let stderr = out.stderr.trim();
     if !stderr.is_empty() {
-        return format!("{label} failed (exit {}): {stderr}", out.exit_code);
+        return format!(
+            "{label} failed (exit {}): {}",
+            out.exit_code,
+            redact_and_bound_cli_detail(stderr)
+        );
     }
     let stdout = out.stdout.trim();
     if !stdout.is_empty() {
-        let (bounded, cut) = truncate_utf8(stdout, MAX_CLI_ERROR_STDOUT_BYTES);
-        let suffix = if cut { "..." } else { "" };
-        return format!("{label} failed (exit {}): {bounded}{suffix}", out.exit_code);
+        return format!(
+            "{label} failed (exit {}): {}",
+            out.exit_code,
+            redact_and_bound_cli_detail(stdout)
+        );
     }
     format!(
         "{label} failed (exit {}): (no output on stderr or stdout)",
@@ -341,6 +373,7 @@ async fn run_codex_cli(
     system_prompt: &str,
     user_prompt: &str,
     repo_dir: &Path,
+    is_git_repo: bool,
     timeout_secs: u64,
 ) -> Result<String, String> {
     let exe = resolve_official_cli("codex").await?;
@@ -349,6 +382,9 @@ async fn run_codex_cli(
         "--sandbox".to_string(),
         "read-only".to_string(),
     ];
+    if !is_git_repo {
+        args.push("--skip-git-repo-check".to_string());
+    }
     if let Some(model) = &runner.model {
         args.push("-m".to_string());
         args.push(model.clone());
@@ -777,14 +813,14 @@ mod tests {
     #[tokio::test]
     async fn custom_runner_refuses_without_explicit_opt_in() {
         let runner = RunnerSpec::custom("local".into(), None);
-        let err = execute_prompt(&runner, "sys", "user", Path::new("."), &[], false, 10)
+        let err = execute_prompt(&runner, "sys", "user", Path::new("."), &[], false, true, 10)
             .await
             .unwrap_err();
         assert!(err.contains("--allow-custom-runners"));
     }
 
     #[test]
-    fn format_cli_failure_falls_back_to_bounded_stdout_when_stderr_empty() {
+    fn format_cli_failure_falls_back_to_bounded_stdout_and_redacts_across_512_boundary() {
         let out_stdout = ProcOutput {
             exit_code: 1,
             stdout: "Not logged in · Please run /login\n".into(),
@@ -794,6 +830,19 @@ mod tests {
         let msg = format_cli_failure("claude CLI", &out_stdout);
         assert!(msg.contains("exit 1"));
         assert!(msg.contains("Not logged in"));
+
+        let prefix = "x".repeat(506);
+        let boundary_stdout = format!("{prefix} sk-ant-secret1234567890abcdef tail");
+        let boundary_out = ProcOutput {
+            exit_code: 1,
+            stdout: boundary_stdout,
+            stderr: String::new(),
+            stdout_truncated: false,
+        };
+        let boundary_msg = format_cli_failure("claude CLI", &boundary_out);
+        assert!(!boundary_msg.contains("sk-ant"));
+        assert!(!boundary_msg.contains("secret1234"));
+        assert!(boundary_msg.ends_with("..."));
 
         let out_stderr = ProcOutput {
             exit_code: 2,
