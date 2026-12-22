@@ -4,11 +4,13 @@
 use crate::git::{
     load_context_docs, load_local_diff, load_repo_config, resolve_git_toplevel, validate_repo_dir,
 };
-use crate::github::load_pr;
+use crate::github::{load_pr, parse_pr_url};
 use crate::proc::redact_secrets;
 use crate::runner::{discover_runner_catalog, execute_prompt};
 use pruenzli_core::codec::{decode_facet_response, DecodedFacetOutput};
-use pruenzli_core::config::{parse_runner_spec, resolve_execution_plan, CustomRunnerConfig};
+use pruenzli_core::config::{
+    parse_runner_spec, resolve_execution_plan, CustomRunnerConfig, RepoConfig,
+};
 use pruenzli_core::diff::{
     attach_snippets, filter_diff_files, parse_unified_diff, render_filtered_diff, DiffFile,
 };
@@ -117,6 +119,7 @@ pub struct DryRunOutcome {
 
 struct PreparedReview {
     repo_root: PathBuf,
+    remote_url_only: bool,
     target: ReviewTarget,
     bar: QualityBar,
     facets: Vec<Facet>,
@@ -132,30 +135,63 @@ struct PreparedReview {
 }
 
 async fn prepare_review(req: &ReviewRequest) -> Result<PreparedReview, String> {
-    let repo_dir_raw = req.repo_dir.clone();
-    let raw_dir = tokio::task::spawn_blocking(move || validate_repo_dir(&repo_dir_raw))
-        .await
-        .map_err(|e| format!("repo validation task failed: {e}"))??;
-    let repo_root = resolve_git_toplevel(&raw_dir, req.timeout_secs).await?;
-
-    let context_budget = req.context_budget_bytes.min(200_000);
-    let repo_for_fs = repo_root.clone();
-    let need_auto_runner = req.runners.is_empty();
-    let (cfg, context_docs, auto_runner_id) = tokio::task::spawn_blocking(move || {
-        let cfg = load_repo_config(&repo_for_fs)?;
-        let docs = load_context_docs(&repo_for_fs, context_budget);
-        let auto_runner = if need_auto_runner && cfg.default_runners.is_empty() {
-            discover_runner_catalog(&cfg.custom_runners)
-                .into_iter()
-                .find(|c| c.configured && c.kind != pruenzli_core::review::RunnerKind::CustomCli)
-                .map(|c| c.id)
+    let remote_url_only = req.repo_dir.trim().is_empty();
+    let (repo_root, cfg, context_docs, auto_runner_id, remote_pr_url) = if remote_url_only {
+        let raw_pr = req.pr_ref.as_deref().ok_or_else(|| {
+            "a GitHub PR URL is required when no local repository directory is provided".to_string()
+        })?;
+        let (canonical_url, _, _) = parse_pr_url(raw_pr)?;
+        let need_auto_runner = req.runners.is_empty();
+        let auto_runner = if need_auto_runner {
+            tokio::task::spawn_blocking(move || {
+                discover_runner_catalog(&[])
+                    .into_iter()
+                    .find(|c| {
+                        c.configured && c.kind != pruenzli_core::review::RunnerKind::CustomCli
+                    })
+                    .map(|c| c.id)
+            })
+            .await
+            .map_err(|e| format!("runner discovery task failed: {e}"))?
         } else {
             None
         };
-        Ok::<_, String>((cfg, docs, auto_runner))
-    })
-    .await
-    .map_err(|e| format!("repo context loader task failed: {e}"))??;
+        (
+            std::env::temp_dir(),
+            RepoConfig::default(),
+            Vec::new(),
+            auto_runner,
+            Some(canonical_url),
+        )
+    } else {
+        let repo_dir_raw = req.repo_dir.clone();
+        let raw_dir = tokio::task::spawn_blocking(move || validate_repo_dir(&repo_dir_raw))
+            .await
+            .map_err(|e| format!("repo validation task failed: {e}"))??;
+        let repo_root = resolve_git_toplevel(&raw_dir, req.timeout_secs).await?;
+
+        let context_budget = req.context_budget_bytes.min(200_000);
+        let repo_for_fs = repo_root.clone();
+        let need_auto_runner = req.runners.is_empty();
+        let (cfg, context_docs, auto_runner_id) = tokio::task::spawn_blocking(move || {
+            let cfg = load_repo_config(&repo_for_fs)?;
+            let docs = load_context_docs(&repo_for_fs, context_budget);
+            let auto_runner = if need_auto_runner && cfg.default_runners.is_empty() {
+                discover_runner_catalog(&cfg.custom_runners)
+                    .into_iter()
+                    .find(|c| {
+                        c.configured && c.kind != pruenzli_core::review::RunnerKind::CustomCli
+                    })
+                    .map(|c| c.id)
+            } else {
+                None
+            };
+            Ok::<_, String>((cfg, docs, auto_runner))
+        })
+        .await
+        .map_err(|e| format!("repo context loader task failed: {e}"))??;
+        (repo_root, cfg, context_docs, auto_runner_id, None)
+    };
 
     let bar = req.bar.unwrap_or(cfg.bar);
     let facets = match &req.facets {
@@ -184,7 +220,29 @@ async fn prepare_review(req: &ReviewRequest) -> Result<PreparedReview, String> {
         &cfg.custom_runners,
     )?;
 
-    let (raw_diff, raw_truncated, target, pr_title, pr_body) = if let Some(pr_ref) = &req.pr_ref {
+    let (raw_diff, raw_truncated, target, pr_title, pr_body) = if let Some(url) = remote_pr_url {
+        let loaded = load_pr(std::path::Path::new(""), &url, req.timeout_secs).await?;
+        let target = ReviewTarget {
+            repo_dir: String::new(),
+            base_ref: loaded.meta.base_ref.clone(),
+            pr_number: Some(loaded.meta.number),
+            pr_url: Some(if loaded.meta.url.trim().is_empty() {
+                url
+            } else {
+                loaded.meta.url.clone()
+            }),
+            pr_title: Some(loaded.meta.title.clone()),
+            head_sha: Some(loaded.meta.head_sha.clone()),
+            committed_only: true,
+        };
+        (
+            loaded.diff,
+            loaded.raw_truncated,
+            target,
+            Some(loaded.meta.title),
+            Some(loaded.meta.body),
+        )
+    } else if let Some(pr_ref) = &req.pr_ref {
         let loaded = load_pr(&repo_root, pr_ref, req.timeout_secs).await?;
         let target = ReviewTarget {
             repo_dir: repo_root.to_string_lossy().into_owned(),
@@ -238,6 +296,7 @@ async fn prepare_review(req: &ReviewRequest) -> Result<PreparedReview, String> {
 
     Ok(PreparedReview {
         repo_root,
+        remote_url_only,
         target,
         bar,
         facets,
@@ -331,7 +390,7 @@ pub async fn run_review(
     let shared_pr_title = Arc::new(prepared.pr_title);
     let shared_pr_body = Arc::new(prepared.pr_body);
     let timeout_secs = req.timeout_secs.clamp(5, 3600);
-    let allow_custom = req.allow_custom_runners;
+    let allow_custom = req.allow_custom_runners && !prepared.remote_url_only;
     let context_budget = req.context_budget_bytes.min(200_000);
     let bar = prepared.bar;
 
@@ -546,14 +605,19 @@ pub async fn chat_about_finding(
         .ok_or_else(|| format!("finding '{finding_id}' not found in review '{}'", review.id))?;
 
     let repo_raw = review.target.repo_dir.clone();
-    let (repo_dir, cfg, context_docs) = tokio::task::spawn_blocking(move || {
-        let dir = validate_repo_dir(&repo_raw)?;
-        let cfg = load_repo_config(&dir).unwrap_or_default();
-        let docs = load_context_docs(&dir, 8_000);
-        Ok::<_, String>((dir, cfg, docs))
-    })
-    .await
-    .map_err(|e| format!("chat context loader task failed: {e}"))??;
+    let remote_url_only = repo_raw.trim().is_empty();
+    let (repo_dir, cfg, context_docs) = if remote_url_only {
+        (std::env::temp_dir(), RepoConfig::default(), Vec::new())
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let dir = validate_repo_dir(&repo_raw)?;
+            let cfg = load_repo_config(&dir).unwrap_or_default();
+            let docs = load_context_docs(&dir, 8_000);
+            Ok::<_, String>((dir, cfg, docs))
+        })
+        .await
+        .map_err(|e| format!("chat context loader task failed: {e}"))??
+    };
 
     let runner = parse_runner_spec(runner_spec_raw, &cfg.custom_runners)?;
     let (sys, user) = build_finding_chat_prompt(finding, history, trimmed_q, &context_docs);
@@ -563,7 +627,7 @@ pub async fn chat_about_finding(
         &user,
         &repo_dir,
         &cfg.custom_runners,
-        allow_custom_runners,
+        allow_custom_runners && !remote_url_only,
         timeout_secs.clamp(5, 600),
     )
     .await?;
@@ -578,5 +642,29 @@ pub async fn chat_about_finding(
 fn emit(tx: &Option<mpsc::UnboundedSender<ProgressEvent>>, event: ProgressEvent) {
     if let Some(sender) = tx {
         let _ = sender.send(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn url_only_review_requires_full_github_pr_url() {
+        let req_missing = ReviewRequest {
+            repo_dir: String::new(),
+            pr_ref: None,
+            ..Default::default()
+        };
+        let err = run_dry_run(&req_missing).await.unwrap_err();
+        assert!(err.contains("GitHub PR URL"));
+
+        let req_bare_num = ReviewRequest {
+            repo_dir: String::new(),
+            pr_ref: Some("42".into()),
+            ..Default::default()
+        };
+        let err = run_dry_run(&req_bare_num).await.unwrap_err();
+        assert!(err.contains("invalid PR URL"));
     }
 }

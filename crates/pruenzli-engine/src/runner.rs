@@ -3,9 +3,10 @@
 
 use crate::proc::{
     redact_secrets, resolve_executable_path, resolve_safe_custom_executable, run_command_argv,
-    ProcOptions,
+    ProcOptions, ProcOutput,
 };
 use pruenzli_core::config::{validate_model_name, CustomRunnerConfig, PromptMode};
+use pruenzli_core::diff::truncate_utf8;
 use pruenzli_core::review::{RunnerKind, RunnerSpec};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -266,6 +267,26 @@ pub async fn execute_prompt(
     res.map_err(|e| redact_secrets(&e))
 }
 
+/// Maximum stdout bytes echoed when a CLI exits non-zero with empty stderr.
+const MAX_CLI_ERROR_STDOUT_BYTES: usize = 512;
+
+fn format_cli_failure(label: &str, out: &ProcOutput) -> String {
+    let stderr = out.stderr.trim();
+    if !stderr.is_empty() {
+        return format!("{label} failed (exit {}): {stderr}", out.exit_code);
+    }
+    let stdout = out.stdout.trim();
+    if !stdout.is_empty() {
+        let (bounded, cut) = truncate_utf8(stdout, MAX_CLI_ERROR_STDOUT_BYTES);
+        let suffix = if cut { "..." } else { "" };
+        return format!("{label} failed (exit {}): {bounded}{suffix}", out.exit_code);
+    }
+    format!(
+        "{label} failed (exit {}): (no output on stderr or stdout)",
+        out.exit_code
+    )
+}
+
 async fn resolve_official_cli(name: &'static str) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         resolve_executable_path(name, true)
@@ -310,11 +331,7 @@ async fn run_claude_cli(
     .await?;
 
     if out.exit_code != 0 {
-        return Err(format!(
-            "claude CLI failed (exit {}): {}",
-            out.exit_code,
-            out.stderr.trim()
-        ));
+        return Err(format_cli_failure("claude CLI", &out));
     }
     Ok(out.stdout)
 }
@@ -353,11 +370,7 @@ async fn run_codex_cli(
     .await?;
 
     if out.exit_code != 0 {
-        return Err(format!(
-            "codex CLI failed (exit {}): {}",
-            out.exit_code,
-            out.stderr.trim()
-        ));
+        return Err(format_cli_failure("codex CLI", &out));
     }
     Ok(out.stdout)
 }
@@ -390,11 +403,7 @@ async fn run_gemini_cli(
     .await?;
 
     if out.exit_code != 0 {
-        return Err(format!(
-            "gemini CLI failed (exit {}): {}",
-            out.exit_code,
-            out.stderr.trim()
-        ));
+        return Err(format_cli_failure("gemini CLI", &out));
     }
     Ok(out.stdout)
 }
@@ -466,11 +475,9 @@ async fn run_custom_cli(
     .await?;
 
     if out.exit_code != 0 {
-        return Err(format!(
-            "custom runner '{}' failed (exit {}): {}",
-            cfg.name,
-            out.exit_code,
-            out.stderr.trim()
+        return Err(format_cli_failure(
+            &format!("custom runner '{}'", cfg.name),
+            &out,
         ));
     }
     Ok(out.stdout)
@@ -774,5 +781,36 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("--allow-custom-runners"));
+    }
+
+    #[test]
+    fn format_cli_failure_falls_back_to_bounded_stdout_when_stderr_empty() {
+        let out_stdout = ProcOutput {
+            exit_code: 1,
+            stdout: "Not logged in · Please run /login\n".into(),
+            stderr: String::new(),
+            stdout_truncated: false,
+        };
+        let msg = format_cli_failure("claude CLI", &out_stdout);
+        assert!(msg.contains("exit 1"));
+        assert!(msg.contains("Not logged in"));
+
+        let out_stderr = ProcOutput {
+            exit_code: 2,
+            stdout: "ignored stdout".into(),
+            stderr: "bad flag".into(),
+            stdout_truncated: false,
+        };
+        let msg2 = format_cli_failure("claude CLI", &out_stderr);
+        assert!(msg2.contains("bad flag"));
+        assert!(!msg2.contains("ignored stdout"));
+
+        let out_empty = ProcOutput {
+            exit_code: 1,
+            stdout: "  ".into(),
+            stderr: "  ".into(),
+            stdout_truncated: false,
+        };
+        assert!(format_cli_failure("claude CLI", &out_empty).contains("no output"));
     }
 }
