@@ -3,7 +3,8 @@
 
 use pruenzli_core::render::format_pr_comment;
 use pruenzli_core::review::{
-    ChatMessage, ChatRole, Facet, Finding, FindingStatus, QualityBar, ReviewResult, RunnerKind,
+    collect_settled_ids, evaluate_bar, ChatMessage, ChatRole, Facet, Finding, FindingStatus,
+    QualityBar, ReviewResult, RunnerKind,
 };
 use pruenzli_engine::github::{fetch_pr_metadata_by_url, parse_pr_url, publish_pr_comment};
 use pruenzli_engine::orchestrator::{
@@ -30,6 +31,7 @@ pub struct PrItem {
     pub number: u64,
     pub title: Option<String>,
     pub loading_title: bool,
+    pub status_save_seq: u64,
     pub review: Option<ReviewResult>,
     pub finding_chats: BTreeMap<String, Vec<ChatMessage>>,
 }
@@ -156,10 +158,9 @@ pub struct GuiState {
     pub launch_dialog: Option<LaunchDialog>,
     pub publish_dialog: Option<PublishDialog>,
     pub publish_req_seq: u64,
-    pub status_save_seq: u64,
 
-    // Active review & chat tracking
-    pub active_review: Option<(u64, u64)>, // (entry_id, run_id)
+    // Active review & chat tracking (with AbortHandles so deleting a PR cancels work immediately)
+    pub active_review: Option<(u64, u64, tokio::task::AbortHandle)>,
     pub review_run_seq: u64,
     pub progress_completed: usize,
     pub progress_total: usize,
@@ -167,7 +168,7 @@ pub struct GuiState {
 
     pub chat_input: String,
     pub chat_runner_id: String,
-    pub active_chat: Option<(u64, u64)>, // (entry_id, chat_id)
+    pub active_chat: Option<(u64, u64, tokio::task::AbortHandle)>,
     pub chat_req_seq: u64,
 
     pub status_message: String,
@@ -274,7 +275,6 @@ impl GuiState {
             launch_dialog: None,
             publish_dialog: None,
             publish_req_seq: 0,
-            status_save_seq: 0,
             active_review: None,
             review_run_seq: 0,
             progress_completed: 0,
@@ -356,7 +356,6 @@ impl GuiState {
             launch_dialog: None,
             publish_dialog: None,
             publish_req_seq: 0,
-            status_save_seq: 0,
             active_review: None,
             review_run_seq: 0,
             progress_completed: 0,
@@ -399,7 +398,9 @@ impl GuiState {
     }
 
     pub fn is_reviewing_entry(&self, entry_id: u64) -> bool {
-        self.active_review.is_some_and(|(eid, _)| eid == entry_id)
+        self.active_review
+            .as_ref()
+            .is_some_and(|(eid, _, _)| *eid == entry_id)
     }
 
     pub fn chat_sending(&self) -> bool {
@@ -430,13 +431,10 @@ impl GuiState {
         self.sync_selection();
     }
 
-    pub fn visible_findings(&self) -> Vec<&Finding> {
-        let Some(review) = self.active_review() else {
-            return Vec::new();
-        };
-        review
-            .findings
-            .iter()
+    pub fn visible_findings_iter(&self) -> impl Iterator<Item = &Finding> {
+        self.active_review()
+            .into_iter()
+            .flat_map(|review| review.findings.iter())
             .filter(|f| self.show_settled || !f.status.is_settled())
             .filter(|f| self.facet_filter.is_none_or(|fac| f.facet == fac))
             .filter(|f| {
@@ -445,17 +443,61 @@ impl GuiState {
                     .is_none_or(|rid| f.sources.iter().any(|s| s.runner_id == rid))
             })
             .filter(|f| !self.consensus_only || f.agreement_count >= 2)
-            .collect()
+    }
+
+    pub fn visible_findings(&self) -> Vec<&Finding> {
+        self.visible_findings_iter().collect()
     }
 
     pub fn selected_finding(&self) -> Option<&Finding> {
-        let vis = self.visible_findings();
-        if let Some(id) = &self.selected_finding_id {
-            if let Some(found) = vis.iter().find(|f| f.id == *id) {
-                return Some(*found);
+        let mut first = None;
+        for f in self.visible_findings_iter() {
+            if first.is_none() {
+                first = Some(f);
+            }
+            if self.selected_finding_id.as_deref() == Some(f.id.as_str()) {
+                return Some(f);
             }
         }
-        vis.first().copied()
+        first
+    }
+
+    fn clear_entry_ephemeral_state(&mut self, entry_id: u64) {
+        if self
+            .launch_dialog
+            .as_ref()
+            .is_some_and(|d| d.entry_id == entry_id)
+        {
+            self.launch_dialog = None;
+        }
+        if self
+            .publish_dialog
+            .as_ref()
+            .is_some_and(|d| d.entry_id == entry_id)
+        {
+            self.publish_dialog = None;
+        }
+        if self
+            .active_review
+            .as_ref()
+            .is_some_and(|(eid, _, _)| *eid == entry_id)
+        {
+            if let Some((_, _, handle)) = self.active_review.take() {
+                handle.abort();
+            }
+            self.progress_completed = 0;
+            self.progress_total = 0;
+            self.progress_label.clear();
+        }
+        if self
+            .active_chat
+            .as_ref()
+            .is_some_and(|(eid, _, _)| *eid == entry_id)
+        {
+            if let Some((_, _, handle)) = self.active_chat.take() {
+                handle.abort();
+            }
+        }
     }
 
     pub fn sync_selection(&mut self) {
@@ -521,11 +563,21 @@ impl GuiState {
                 number,
                 title: None,
                 loading_title: true,
+                status_save_seq: 0,
                 review: None,
                 finding_chats: BTreeMap::new(),
             },
         );
-        self.prs.truncate(MAX_GUI_PRS);
+        if self.prs.len() > MAX_GUI_PRS {
+            let evicted_ids: Vec<u64> = self
+                .prs
+                .drain(MAX_GUI_PRS..)
+                .map(|evicted| evicted.entry_id)
+                .collect();
+            for evicted_id in evicted_ids {
+                self.clear_entry_ephemeral_state(evicted_id);
+            }
+        }
         self.send_store(StoreWriteOp::UpsertPr {
             url: canonical_url.clone(),
             repo_slug: repo_slug.clone(),
@@ -556,7 +608,8 @@ impl GuiState {
         true
     }
 
-    /// Delete a PR from Column 1, wiping its review and chat turns from memory and `gui-prs.json`.
+    /// Delete a PR from Column 1, wiping its review and chat turns from memory and `gui-prs.json`,
+    /// and aborting any in-flight review or chat task for that PR.
     pub fn delete_pr(&mut self, entry_id: u64) {
         let Some(pos) = self.prs.iter().position(|p| p.entry_id == entry_id) else {
             return;
@@ -565,30 +618,7 @@ impl GuiState {
         self.send_store(StoreWriteOp::DeletePr {
             url: removed.url.clone(),
         });
-
-        if self
-            .launch_dialog
-            .as_ref()
-            .is_some_and(|d| d.entry_id == entry_id)
-        {
-            self.launch_dialog = None;
-        }
-        if self
-            .publish_dialog
-            .as_ref()
-            .is_some_and(|d| d.entry_id == entry_id)
-        {
-            self.publish_dialog = None;
-        }
-        if self.active_review.is_some_and(|(eid, _)| eid == entry_id) {
-            self.active_review = None;
-            self.progress_completed = 0;
-            self.progress_total = 0;
-            self.progress_label.clear();
-        }
-        if self.active_chat.is_some_and(|(eid, _)| eid == entry_id) {
-            self.active_chat = None;
-        }
+        self.clear_entry_ephemeral_state(entry_id);
 
         if self.selected_entry_id == Some(entry_id) {
             let next_id = self
@@ -615,6 +645,12 @@ impl GuiState {
             return;
         };
         self.select_pr(entry_id);
+        let mut selected_runners = self.default_runners.clone();
+        for entry in &self.runner_catalog {
+            if entry.kind != RunnerKind::CustomCli {
+                selected_runners.entry(entry.id.clone()).or_insert(false);
+            }
+        }
         self.launch_dialog = Some(LaunchDialog {
             entry_id: pr.entry_id,
             pr_url: pr.url.clone(),
@@ -622,7 +658,7 @@ impl GuiState {
             pr_title: pr.title,
             bar: self.default_bar,
             enabled_facets: self.default_facets.clone(),
-            selected_runners: self.default_runners.clone(),
+            selected_runners,
             extra_hint: String::new(),
             error: None,
         });
@@ -679,7 +715,6 @@ impl GuiState {
 
         self.review_run_seq = self.review_run_seq.wrapping_add(1);
         let run_id = self.review_run_seq;
-        self.active_review = Some((entry_id, run_id));
         self.progress_completed = 0;
         self.progress_total = 0;
         self.progress_label = format!("Fetching diff for {pr_label}...");
@@ -705,7 +740,7 @@ impl GuiState {
 
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
-        self.rt.spawn(async move {
+        let handle = self.rt.spawn(async move {
             let (ptx, mut prx) = mpsc::unbounded_channel();
             let fwd_tx = tx.clone();
             let fwd_repaint = repaint.clone();
@@ -734,6 +769,7 @@ impl GuiState {
                 },
             );
         });
+        self.active_review = Some((entry_id, run_id, handle.abort_handle()));
     }
 
     pub fn set_finding_status(&mut self, finding_id: &str, status: FindingStatus) {
@@ -753,10 +789,17 @@ impl GuiState {
             return;
         };
         finding.status = status;
+        rev.settled_ids = collect_settled_ids(&rev.findings, &[]);
+        rev.verdict = evaluate_bar(
+            rev.bar,
+            &rev.findings,
+            &rev.failures,
+            rev.execution_plan.len(),
+        );
+        pr.status_save_seq = pr.status_save_seq.wrapping_add(1);
+        let seq = pr.status_save_seq;
         let pr_url = pr.url.clone();
 
-        self.status_save_seq = self.status_save_seq.wrapping_add(1);
-        let seq = self.status_save_seq;
         self.sync_selection();
         self.status_message = format!("Marked '{finding_id}' as {}.", status.as_str());
         self.send_store(StoreWriteOp::SetFindingStatus {
@@ -766,6 +809,16 @@ impl GuiState {
             finding_id: finding_id.to_string(),
             status,
         });
+    }
+
+    pub fn open_publish_dialog_by_id(&mut self, finding_id: &str) {
+        if let Some(finding) = self
+            .active_review()
+            .and_then(|r| r.findings.iter().find(|f| f.id == finding_id))
+            .cloned()
+        {
+            self.open_publish_dialog(&finding);
+        }
     }
 
     pub fn open_publish_dialog(&mut self, finding: &Finding) {
@@ -799,13 +852,17 @@ impl GuiState {
         if !dlg.confirmed || dlg.publishing {
             return;
         }
-        let pr_ref = dlg.pr_ref.trim().to_string();
-        if pr_ref.is_empty() {
-            let msg = "Enter a GitHub PR URL first.".to_string();
-            dlg.error = Some(msg.clone());
-            self.status_message = msg;
-            return;
-        }
+        let raw_ref = dlg.pr_ref.trim();
+        let canonical_url = match parse_pr_url(raw_ref) {
+            Ok((url, _, _)) => url,
+            Err(err) => {
+                let msg = redact_secrets(&err);
+                dlg.error = Some(msg.clone());
+                self.status_message = msg;
+                return;
+            }
+        };
+        dlg.pr_ref = canonical_url.clone();
         dlg.error = None;
         dlg.publishing = true;
         let entry_id = dlg.entry_id;
@@ -813,10 +870,10 @@ impl GuiState {
         let body = dlg.body.clone();
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
-        self.status_message = format!("Publishing confirmed comment to {pr_ref}...");
+        self.status_message = format!("Publishing confirmed comment to {canonical_url}...");
 
         self.rt.spawn(async move {
-            let res = publish_pr_comment(Path::new(""), &pr_ref, &body, true, 60).await;
+            let res = publish_pr_comment(Path::new(""), &canonical_url, &body, true, 60).await;
             send_msg(
                 &tx,
                 &repaint,
@@ -850,7 +907,6 @@ impl GuiState {
         self.chat_input.clear();
         self.chat_req_seq = self.chat_req_seq.wrapping_add(1);
         let chat_id = self.chat_req_seq;
-        self.active_chat = Some((entry_id, chat_id));
 
         let pr_url = pr.url.clone();
         let runner_id = self.chat_runner_id.clone();
@@ -876,7 +932,7 @@ impl GuiState {
         self.status_message = format!("Asking {runner_id}...");
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
-        self.rt.spawn(async move {
+        let handle = self.rt.spawn(async move {
             let res = chat_about_finding(
                 &review,
                 &finding_id,
@@ -898,6 +954,7 @@ impl GuiState {
                 },
             );
         });
+        self.active_chat = Some((entry_id, chat_id, handle.abort_handle()));
     }
 
     pub fn drain_messages(&mut self) {
@@ -939,6 +996,7 @@ impl GuiState {
                             number: saved.number,
                             title: saved.title,
                             loading_title: false,
+                            status_save_seq: 0,
                             review: saved.review,
                             finding_chats: saved.finding_chats,
                         });
@@ -950,7 +1008,11 @@ impl GuiState {
                         self.add_pr_url(&cli_pr);
                     } else {
                         self.status_message = match warning {
-                            Some(w) => format!("Loaded {} PR(s) — warning: {w}", self.prs.len()),
+                            Some(w) => format!(
+                                "Loaded {} PR(s) — warning: {}",
+                                self.prs.len(),
+                                redact_secrets(&w)
+                            ),
                             None if self.prs.is_empty() => {
                                 "Paste a GitHub PR URL in the left column to start a review."
                                     .to_string()
@@ -985,11 +1047,17 @@ impl GuiState {
                                     title: Some(clean),
                                 });
                             }
-                            self.status_message = format!("Ready to review {display_slug}.");
+                            if !self.review_running() {
+                                self.status_message = format!("Ready to review {display_slug}.");
+                            }
                         }
                         Err(err) => {
-                            self.status_message =
-                                format!("Could not load title for {display_slug}: {err}");
+                            if !self.review_running() {
+                                self.status_message = format!(
+                                    "Could not load title for {display_slug}: {}",
+                                    redact_secrets(&err)
+                                );
+                            }
                         }
                     }
                 }
@@ -998,7 +1066,11 @@ impl GuiState {
                     run_id,
                     event,
                 } => {
-                    if self.active_review != Some((entry_id, run_id)) {
+                    if !self
+                        .active_review
+                        .as_ref()
+                        .is_some_and(|(eid, rid, _)| *eid == entry_id && *rid == run_id)
+                    {
                         continue;
                     }
                     match event {
@@ -1046,7 +1118,11 @@ impl GuiState {
                     run_id,
                     result,
                 } => {
-                    if self.active_review != Some((entry_id, run_id)) {
+                    if !self
+                        .active_review
+                        .as_ref()
+                        .is_some_and(|(eid, rid, _)| *eid == entry_id && *rid == run_id)
+                    {
                         continue;
                     }
                     self.active_review = None;
@@ -1067,11 +1143,21 @@ impl GuiState {
                                 review.findings.iter().map(|f| f.id.as_str()).collect();
                             pr.finding_chats
                                 .retain(|fid, _| live_ids.contains(fid.as_str()));
+                            pr.status_save_seq = pr.status_save_seq.wrapping_add(1);
                             let count = review.findings.len();
                             let verdict = review.verdict.kind.as_str().to_uppercase();
                             let pr_url = pr.url.clone();
                             let slug = pr.display_slug();
                             pr.review = Some(review.clone());
+                            if self
+                                .active_chat
+                                .as_ref()
+                                .is_some_and(|(eid, _, _)| *eid == entry_id)
+                            {
+                                if let Some((_, _, handle)) = self.active_chat.take() {
+                                    handle.abort();
+                                }
+                            }
                             self.send_store(StoreWriteOp::SetPrReview {
                                 url: pr_url,
                                 review: Box::new(review),
@@ -1084,8 +1170,11 @@ impl GuiState {
                                 format!("{slug} finished: {verdict} ({count} finding(s)).");
                         }
                         Err(err) => {
-                            self.status_message =
-                                format!("Review failed for {}: {err}", pr.display_slug());
+                            self.status_message = format!(
+                                "Review failed for {}: {}",
+                                pr.display_slug(),
+                                redact_secrets(&err)
+                            );
                         }
                     }
                 }
@@ -1095,7 +1184,11 @@ impl GuiState {
                     finding_id,
                     result,
                 } => {
-                    if self.active_chat != Some((entry_id, chat_id)) {
+                    if !self
+                        .active_chat
+                        .as_ref()
+                        .is_some_and(|(eid, cid, _)| *eid == entry_id && *cid == chat_id)
+                    {
                         continue;
                     }
                     self.active_chat = None;
@@ -1104,6 +1197,13 @@ impl GuiState {
                     };
                     match result {
                         Ok(msg) => {
+                            let finding_exists = pr
+                                .review
+                                .as_ref()
+                                .is_some_and(|r| r.findings.iter().any(|f| f.id == finding_id));
+                            if !finding_exists {
+                                continue;
+                            }
                             let pr_url = pr.url.clone();
                             let turns = pr.finding_chats.entry(finding_id.clone()).or_default();
                             turns.push(msg.clone());
@@ -1119,7 +1219,7 @@ impl GuiState {
                             self.status_message = "Chat reply received.".to_string();
                         }
                         Err(err) => {
-                            self.status_message = format!("Chat failed: {err}");
+                            self.status_message = format!("Chat failed: {}", redact_secrets(&err));
                         }
                     }
                 }
@@ -1138,14 +1238,16 @@ impl GuiState {
                     match result {
                         Ok(url) => {
                             self.publish_dialog = None;
-                            self.status_message = format!("Published to PR: {url}");
+                            self.status_message =
+                                format!("Published to PR: {}", redact_secrets(&url));
                         }
                         Err(err) => {
+                            let safe_err = redact_secrets(&err);
                             if let Some(dlg) = self.publish_dialog.as_mut() {
                                 dlg.publishing = false;
-                                dlg.error = Some(err.clone());
+                                dlg.error = Some(safe_err.clone());
                             }
-                            self.status_message = format!("Publish failed: {err}");
+                            self.status_message = format!("Publish failed: {safe_err}");
                         }
                     }
                 }
@@ -1155,8 +1257,10 @@ impl GuiState {
                     result,
                 } => match result {
                     Ok(Some(updated)) => {
-                        if seq == self.status_save_seq {
-                            if let Some(pr) = self.prs.iter_mut().find(|p| p.entry_id == entry_id) {
+                        if let Some(pr) = self.prs.iter_mut().find(|p| p.entry_id == entry_id) {
+                            let same_review =
+                                pr.review.as_ref().is_some_and(|r| r.id == updated.id);
+                            if seq == pr.status_save_seq && same_review {
                                 pr.review = Some(updated);
                                 if self.selected_entry_id == Some(entry_id) {
                                     self.sync_selection();
@@ -1290,25 +1394,152 @@ mod tests {
         let url = "https://github.com/HerrLapsus/pruenzli/pull/10";
         assert!(st.add_pr_url(url));
         let old_id = st.prs[0].entry_id;
-        st.active_review = Some((old_id, 1));
+        let dummy = runtime.spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        st.active_review = Some((old_id, 1, dummy.abort_handle()));
 
         st.delete_pr(old_id);
         assert!(st.prs.is_empty());
         assert!(!st.review_running());
 
-        // Re-add same URL gets a brand-new entry_id
         assert!(st.add_pr_url(url));
         let new_id = st.prs[0].entry_id;
         assert_ne!(old_id, new_id);
 
-        // Stale completion from deleted old_id must be ignored
+        let _ = st.tx.send(GuiMsg::TitleLoaded {
+            entry_id: old_id,
+            result: Ok("Stale Title".into()),
+        });
+        let _ = st.tx.send(GuiMsg::ReviewProgress {
+            entry_id: old_id,
+            run_id: 1,
+            event: ProgressEvent::LoadingDiff,
+        });
         let _ = st.tx.send(GuiMsg::ReviewDone {
             entry_id: old_id,
             run_id: 1,
             result: Ok(demo_review(url, "rev-stale")),
         });
+        let _ = st.tx.send(GuiMsg::ChatDone {
+            entry_id: old_id,
+            chat_id: 1,
+            finding_id: "f-demo-1".into(),
+            result: Ok(ChatMessage {
+                role: ChatRole::Assistant,
+                content: "stale".into(),
+                runner_id: None,
+            }),
+        });
         st.drain_messages();
         assert!(st.prs[0].review.is_none());
+        assert!(st.prs[0].title.is_none());
+        assert!(st.prs[0].finding_chats.is_empty());
+    }
+
+    #[test]
+    fn set_finding_status_updates_verdict_optimistically_and_blocks_stale_status_vs_review_done() {
+        let runtime = rt();
+        let mut st = GuiState::new_detached(runtime.handle().clone());
+        let url_a = "https://github.com/HerrLapsus/pruenzli/pull/10";
+        let url_b = "https://github.com/HerrLapsus/pruenzli/pull/11";
+        assert!(st.add_pr_url(url_a));
+        let id_a = st.prs[0].entry_id;
+        st.prs[0].review = Some(demo_review(url_a, "rev-a-1"));
+        assert!(st.add_pr_url(url_b));
+        let id_b = st.prs[0].entry_id;
+        st.prs[0].review = Some(demo_review(url_b, "rev-b-1"));
+
+        st.select_pr(id_a);
+        st.set_finding_status("f-demo-1", FindingStatus::Fixed);
+        let seq_a = st
+            .prs
+            .iter()
+            .find(|p| p.entry_id == id_a)
+            .unwrap()
+            .status_save_seq;
+        assert_eq!(
+            st.prs
+                .iter()
+                .find(|p| p.entry_id == id_a)
+                .unwrap()
+                .review
+                .as_ref()
+                .unwrap()
+                .verdict
+                .kind,
+            VerdictKind::Ready
+        );
+
+        st.select_pr(id_b);
+        st.set_finding_status("f-demo-1", FindingStatus::Dismissed);
+
+        let dummy = runtime.spawn(async {});
+        st.active_review = Some((id_a, 7, dummy.abort_handle()));
+        let _ = st.tx.send(GuiMsg::ReviewDone {
+            entry_id: id_a,
+            run_id: 7,
+            result: Ok(demo_review(url_a, "rev-a-2")),
+        });
+        let _ = st.tx.send(GuiMsg::StatusSaved {
+            entry_id: id_a,
+            seq: seq_a,
+            result: Ok(Some(demo_review(url_a, "rev-a-1"))),
+        });
+        st.drain_messages();
+        assert_eq!(
+            st.prs
+                .iter()
+                .find(|p| p.entry_id == id_a)
+                .unwrap()
+                .review
+                .as_ref()
+                .unwrap()
+                .id,
+            "rev-a-2"
+        );
+    }
+
+    #[test]
+    fn confirm_and_publish_validates_pr_url_upfront_and_redacts_secrets() {
+        let runtime = rt();
+        let mut st = GuiState::new_detached(runtime.handle().clone());
+        let url = "https://github.com/HerrLapsus/pruenzli/pull/10";
+        assert!(st.add_pr_url(url));
+        st.prs[0].review = Some(demo_review(url, "rev-1"));
+        st.sync_selection();
+
+        let f = st.selected_finding().unwrap().clone();
+        st.open_publish_dialog(&f);
+        let dlg = st.publish_dialog.as_mut().unwrap();
+        dlg.confirmed = true;
+        dlg.pr_ref = "https://user:ghp_1234567890abcdef@github.com/o/r/pull/10".into();
+        st.confirm_and_publish();
+
+        let dlg = st.publish_dialog.as_ref().unwrap();
+        assert!(!dlg.publishing);
+        assert!(dlg.error.is_some());
+        assert!(!st.status_message.contains("ghp_1234567890abcdef"));
+    }
+
+    #[test]
+    fn initial_loaded_gates_actions_and_applies_pending_cli_pr() {
+        let runtime = rt();
+        let mut st = GuiState::new_detached(runtime.handle().clone());
+        st.loading_initial = true;
+        st.pending_cli_pr = Some("https://github.com/HerrLapsus/pruenzli/pull/99".into());
+
+        assert!(!st.add_pr_url("https://github.com/HerrLapsus/pruenzli/pull/1"));
+
+        let _ = st.tx.send(GuiMsg::InitialLoaded {
+            prs: vec![],
+            catalog: vec![],
+            warning: None,
+        });
+        st.drain_messages();
+        assert!(!st.loading_initial);
+        assert_eq!(st.prs.len(), 1);
+        assert_eq!(st.prs[0].number, 99);
     }
 
     #[test]

@@ -13,7 +13,7 @@
   - `pruenzli-tui` — in-process `ratatui` terminal workbench for local repositories (with `$EDITOR` jump, per-facet routing, and post-merge checks).
   - `pruenzli-gui` — streamlined 3-column one-shot PR Desktop GUI (`eframe`/`egui`, zero WebView/Node/Erlang/GTK overhead): **PR List** (quick-add by GitHub PR URL + `Review` / `Delete`) → **Findings List** → **Finding Details + Inline Syntax-Highlighted Hunk + Per-Finding Chat**. *(See tag `v0.1.0` for the earlier full local-repo workbench reference.)*
 - **8 Parallel Specialist Facets:** `security`, `performance`, `sloppiness`, `architecture`, `correctness`, `contracts`, `tests`, `holistic` — merged via deterministic $O(k \log k)$ cross-model consensus scoring.
-- **Per-Facet Model Routing (`REQ-RUN-03`):** Assign heavy models to `security`/`architecture` and fast models to `sloppiness` in `.pruenzli.yml` (`facet_routes:`), CLI (`--route`), Desktop GUI, or TUI.
+- **Per-Facet Model Routing (`REQ-RUN-03`):** Assign heavy models to `security`/`architecture` and fast models to `sloppiness` in `.pruenzli.yml` (`facet_routes:`), CLI (`--route`), or TUI.
 - **All ToS-Compliant Runners (`INV-06`) + Custom Read-Only CLIs (`REQ-RUN-01`):**
   - Official CLIs: `claude`, `codex`, `gemini-cli`
   - Official HTTPS APIs: `anthropic`, `openai`, `gemini`, `openai-compat`

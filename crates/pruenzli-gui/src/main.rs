@@ -206,16 +206,13 @@ impl PruenzliGuiApp {
                     .desired_width((ui.available_width() - 56.0).max(120.0))
                     .hint_text("https://github.com/owner/repo/pull/42"),
             );
-            let enter = edit.lost_focus()
-                && ui.input(|i| {
-                    i.key_pressed(egui::Key::Enter)
-                        && !i.modifiers.shift
-                        && !i.modifiers.ctrl
-                        && !i.modifiers.alt
-                });
+            let non_empty = !self.state.pr_url_input.trim().is_empty();
+            let enter = non_empty
+                && edit.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.is_none());
             let add_clicked = ui
                 .add_enabled(
-                    !self.state.loading_initial && !self.state.pr_url_input.trim().is_empty(),
+                    !self.state.loading_initial && non_empty,
                     egui::Button::new("Add"),
                 )
                 .clicked();
@@ -277,91 +274,103 @@ impl PruenzliGuiApp {
                         Stroke::new(1.0_f32, BORDER_SUBTLE)
                     };
 
-                    let resp = Frame::default()
-                        .fill(bg)
-                        .stroke(stroke)
-                        .corner_radius(6.0)
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(pr.display_slug())
-                                        .strong()
-                                        .monospace()
-                                        .color(ACCENT_CYAN),
-                                );
-                                if is_running_this {
-                                    ui.label(
-                                        RichText::new("RUNNING")
-                                            .small()
-                                            .strong()
-                                            .color(Color32::from_rgb(245, 198, 74)),
-                                    );
-                                } else if let Some(rev) = &pr.review {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            " {} ",
-                                            rev.verdict.kind.as_str().to_uppercase()
-                                        ))
-                                        .small()
-                                        .strong()
-                                        .color(Color32::BLACK)
-                                        .background_color(verdict_color(rev.verdict.kind)),
-                                    );
-                                }
-                            });
+                    let card_resp = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .id_salt(("pr_card", pr.entry_id))
+                                .sense(egui::Sense::click()),
+                            |ui| {
+                                ui.style_mut().interaction.selectable_labels = false;
+                                Frame::default()
+                                    .fill(bg)
+                                    .stroke(stroke)
+                                    .corner_radius(6.0)
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(pr.display_slug())
+                                                    .strong()
+                                                    .monospace()
+                                                    .color(ACCENT_CYAN),
+                                            );
+                                            if is_running_this {
+                                                ui.label(
+                                                    RichText::new("RUNNING")
+                                                        .small()
+                                                        .strong()
+                                                        .color(Color32::from_rgb(245, 198, 74)),
+                                                );
+                                            } else if let Some(rev) = &pr.review {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        " {} ",
+                                                        rev.verdict.kind.as_str().to_uppercase()
+                                                    ))
+                                                    .small()
+                                                    .strong()
+                                                    .color(Color32::BLACK)
+                                                    .background_color(verdict_color(
+                                                        rev.verdict.kind,
+                                                    )),
+                                                );
+                                            }
+                                        });
 
-                            if let Some(title) = &pr.title {
-                                ui.label(RichText::new(title).small());
-                            } else if pr.loading_title {
-                                ui.label(
-                                    RichText::new("Loading PR title…").small().color(TEXT_MUTED),
-                                );
-                            }
+                                        if let Some(title) = &pr.title {
+                                            ui.label(RichText::new(title).small());
+                                        } else if pr.loading_title {
+                                            ui.label(
+                                                RichText::new("Loading PR title…")
+                                                    .small()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                        }
 
-                            if let Some(rev) = &pr.review {
-                                let open_cnt = rev
-                                    .findings
-                                    .iter()
-                                    .filter(|f| !f.status.is_settled())
-                                    .count();
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} finding(s) · {} open",
-                                        rev.findings.len(),
-                                        open_cnt
-                                    ))
-                                    .small()
-                                    .color(TEXT_MUTED),
-                                );
-                            }
+                                        if let Some(rev) = &pr.review {
+                                            let open_cnt = rev
+                                                .findings
+                                                .iter()
+                                                .filter(|f| !f.status.is_settled())
+                                                .count();
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} finding(s) · {} open",
+                                                    rev.findings.len(),
+                                                    open_cnt
+                                                ))
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                            );
+                                        }
 
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        !loading_initial && !any_review_running,
-                                        egui::Button::new(if is_running_this {
-                                            "Reviewing…"
-                                        } else {
-                                            "Review"
-                                        })
-                                        .small(),
-                                    )
-                                    .clicked()
-                                {
-                                    review_id = Some(pr.entry_id);
-                                }
-                                if ui.small_button("Delete").clicked() {
-                                    delete_id = Some(pr.entry_id);
-                                }
-                            });
-                        })
-                        .response
-                        .interact(egui::Sense::click());
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !loading_initial && !any_review_running,
+                                                    egui::Button::new(if is_running_this {
+                                                        "Reviewing…"
+                                                    } else {
+                                                        "Review"
+                                                    })
+                                                    .small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                review_id = Some(pr.entry_id);
+                                            }
+                                            if ui.small_button("Delete").clicked() {
+                                                delete_id = Some(pr.entry_id);
+                                            }
+                                        });
+                                    });
+                            },
+                        )
+                        .response;
 
-                    if resp.clicked() {
+                    if card_resp.clicked() {
                         select_id = Some(pr.entry_id);
                     }
                     ui.add_space(6.0);
@@ -425,36 +434,38 @@ impl PruenzliGuiApp {
                     }
                 });
 
-            let runners: Vec<String> = self
-                .state
-                .active_review()
-                .map(|r| r.runners.clone())
-                .unwrap_or_default();
-            let runner_text = self.state.runner_filter.as_deref().unwrap_or("All runners");
-            egui::ComboBox::from_id_salt("runner_filter")
-                .selected_text(runner_text)
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(self.state.runner_filter.is_none(), "All runners")
-                        .clicked()
-                    {
-                        self.state.runner_filter = None;
-                        self.state.sync_selection();
-                    }
-                    for r in runners {
+            let mut picked_runner: Option<Option<String>> = None;
+            {
+                let runner_text = self.state.runner_filter.as_deref().unwrap_or("All runners");
+                egui::ComboBox::from_id_salt("runner_filter")
+                    .selected_text(runner_text)
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
                         if ui
-                            .selectable_label(
-                                self.state.runner_filter.as_deref() == Some(r.as_str()),
-                                &r,
-                            )
+                            .selectable_label(self.state.runner_filter.is_none(), "All runners")
                             .clicked()
                         {
-                            self.state.runner_filter = Some(r);
-                            self.state.sync_selection();
+                            picked_runner = Some(None);
                         }
-                    }
-                });
+                        if let Some(rev) = self.state.active_review() {
+                            for r in &rev.runners {
+                                if ui
+                                    .selectable_label(
+                                        self.state.runner_filter.as_deref() == Some(r.as_str()),
+                                        r,
+                                    )
+                                    .clicked()
+                                {
+                                    picked_runner = Some(Some(r.clone()));
+                                }
+                            }
+                        }
+                    });
+            }
+            if let Some(next_runner) = picked_runner {
+                self.state.runner_filter = next_runner;
+                self.state.sync_selection();
+            }
         });
 
         ui.horizontal(|ui| {
@@ -498,7 +509,12 @@ impl PruenzliGuiApp {
                 return;
             }
 
-            let selected_id = self.state.selected_finding().map(|f| f.id.as_str());
+            let selected_id = self
+                .state
+                .selected_finding_id
+                .as_deref()
+                .filter(|id| visible.iter().any(|f| f.id == *id))
+                .or_else(|| visible.first().map(|f| f.id.as_str()));
             ScrollArea::vertical()
                 .id_salt("findings_list_scroll")
                 .auto_shrink([false, false])
@@ -574,206 +590,239 @@ impl PruenzliGuiApp {
     }
 
     fn render_detail_column(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        let Some(finding) = self.state.selected_finding().cloned() else {
+        if self.state.selected_finding().is_none() {
             self.render_review_overview(ui);
             return;
-        };
+        }
+
+        enum DetailAction {
+            SetStatus(String, FindingStatus),
+            CopyForAgent(String, String),
+            OpenPublish(String),
+            SendChat(String),
+        }
+
+        let mut action: Option<DetailAction> = None;
+        let mut next_chat_runner: Option<String> = None;
 
         ScrollArea::vertical()
             .id_salt("finding_detail_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Header card
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(" {} ", finding.severity.badge()))
-                            .strong()
-                            .color(Color32::BLACK)
-                            .background_color(severity_color(finding.severity)),
-                    );
-                    ui.label(RichText::new(&finding.title).strong().size(17.0));
-                });
-
-                let runners: Vec<&str> = finding
-                    .sources
-                    .iter()
-                    .map(|s| s.runner_id.as_str())
-                    .collect();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Facet: {}  |  Impact: {}  |  Likelihood: {}  |  Status: {}  |  Consensus: {} ({})",
-                            finding.facet.as_str(),
-                            finding.impact.as_str(),
-                            finding.likelihood.as_str(),
-                            finding.status.as_str(),
-                            finding.agreement_count,
-                            runners.join(", ")
-                        ))
-                        .small()
-                        .color(TEXT_MUTED),
-                    );
-                });
-                ui.label(
-                    RichText::new(format!("{}   ({})", finding.location_label(), finding.id))
-                        .monospace()
-                        .color(ACCENT_CYAN),
-                );
-                ui.add_space(8.0);
-
-                // Action Bar: Status Triage + Copy for Agent + Publish to PR
-                ui.add_enabled_ui(!self.state.loading_initial, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .selectable_label(finding.status == FindingStatus::Accepted, "Accept")
-                            .clicked()
-                        {
-                            self.state
-                                .set_finding_status(&finding.id, FindingStatus::Accepted);
-                        }
-                        if ui
-                            .selectable_label(finding.status == FindingStatus::Dismissed, "Dismiss")
-                            .clicked()
-                        {
-                            self.state
-                                .set_finding_status(&finding.id, FindingStatus::Dismissed);
-                        }
-                        if ui
-                            .selectable_label(finding.status == FindingStatus::Fixed, "Mark Fixed")
-                            .clicked()
-                        {
-                            self.state
-                                .set_finding_status(&finding.id, FindingStatus::Fixed);
-                        }
-                        if finding.status != FindingStatus::Open && ui.button("Reopen").clicked() {
-                            self.state
-                                .set_finding_status(&finding.id, FindingStatus::Open);
-                        }
-
-                        ui.separator();
-
-                        if ui.button("Copy for Agent").clicked() {
-                            let repo_hint = self.state.selected_pr().map(|p| p.url.as_str());
-                            let text = format_finding_for_agent(&finding, repo_hint);
-                            ctx.copy_text(text);
-                            self.state.status_message =
-                                format!("Copied finding '{}' prompt to clipboard.", finding.id);
-                        }
-
-                        if ui
-                            .button("Publish to PR…")
-                            .on_hover_text("Review and confirm before posting to GitHub PR")
-                            .clicked()
-                        {
-                            self.state.open_publish_dialog(&finding);
-                        }
-                    });
-                });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                // Finding rationale
-                ui.label(RichText::new(&finding.body).size(13.5));
-
-                if let Some(suggestion) = &finding.suggestion {
-                    ui.add_space(10.0);
-                    Frame::default()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 110, 82)))
-                        .corner_radius(6.0)
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new("Suggested Fix")
-                                    .strong()
-                                    .color(Color32::from_rgb(104, 220, 146)),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(suggestion);
-                        });
-                }
-
-                // Token Syntax-Highlighted Inline Diff Hunk (`REQ-UI-01`)
-                if let Some(snippet) = &finding.snippet {
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "Referenced Diff Hunk — {} (lines {}-{})",
-                            snippet.path, snippet.start_line, snippet.end_line
-                        ))
-                        .strong()
-                        .color(Color32::from_rgb(245, 198, 74)),
-                    );
-                    ui.add_space(4.0);
-
-                    let active_entry_id = self.state.selected_entry_id.unwrap_or(0);
-                    let active_review_id = self
-                        .state
-                        .active_review()
-                        .map(|r| r.id.as_str())
-                        .unwrap_or("");
-                    let cache_key = SnippetCacheKey {
-                        entry_id: active_entry_id,
-                        review_id: active_review_id.to_string(),
-                        finding_id: finding.id.clone(),
-                        path: snippet.path.clone(),
-                        start_line: snippet.start_line,
-                        end_line: snippet.end_line,
-                        dpi_bits: ctx.pixels_per_point().to_bits(),
-                    };
-                    let galley = self.cached_snippet_galley(ctx, cache_key, snippet);
-
-                    Frame::default()
-                        .fill(BG_CODE)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .corner_radius(6.0)
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ScrollArea::horizontal()
-                                .id_salt("inline_hunk_hscroll")
-                                .show(ui, |ui| {
-                                    ui.label(galley);
-                                });
-                        });
-                }
-
-                // Interactive Per-Finding Follow-Up Chat
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Per-Finding Agent Chat").strong().size(14.5));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::ComboBox::from_id_salt("chat_runner_selector")
-                            .selected_text(&self.state.chat_runner_id)
-                            .width(150.0)
-                            .show_ui(ui, |ui| {
-                                for entry in &self.state.runner_catalog {
-                                    if entry.kind == RunnerKind::CustomCli {
-                                        continue;
-                                    }
-                                    let label = if entry.configured {
-                                        format!("{} (ready)", entry.id)
-                                    } else {
-                                        format!("{} (off)", entry.id)
-                                    };
-                                    ui.selectable_value(
-                                        &mut self.state.chat_runner_id,
-                                        entry.id.clone(),
-                                        label,
-                                    );
-                                }
-                            });
-                        ui.label(RichText::new("Runner:").small().color(TEXT_MUTED));
-                    });
-                });
-                ui.add_space(6.0);
-
+                let finding_id_for_chat: String;
                 {
+                    let Some(finding) = self.state.selected_finding() else {
+                        return;
+                    };
+                    finding_id_for_chat = finding.id.clone();
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(" {} ", finding.severity.badge()))
+                                .strong()
+                                .color(Color32::BLACK)
+                                .background_color(severity_color(finding.severity)),
+                        );
+                        ui.label(RichText::new(&finding.title).strong().size(17.0));
+                    });
+
+                    let runners: Vec<&str> = finding
+                        .sources
+                        .iter()
+                        .map(|s| s.runner_id.as_str())
+                        .collect();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Facet: {}  |  Impact: {}  |  Likelihood: {}  |  Status: {}  |  Consensus: {} ({})",
+                                finding.facet.as_str(),
+                                finding.impact.as_str(),
+                                finding.likelihood.as_str(),
+                                finding.status.as_str(),
+                                finding.agreement_count,
+                                runners.join(", ")
+                            ))
+                            .small()
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(format!("{}   ({})", finding.location_label(), finding.id))
+                            .monospace()
+                            .color(ACCENT_CYAN),
+                    );
+                    ui.add_space(8.0);
+
+                    ui.add_enabled_ui(!self.state.loading_initial, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .selectable_label(
+                                    finding.status == FindingStatus::Accepted,
+                                    "Accept",
+                                )
+                                .clicked()
+                            {
+                                action = Some(DetailAction::SetStatus(
+                                    finding.id.clone(),
+                                    FindingStatus::Accepted,
+                                ));
+                            }
+                            if ui
+                                .selectable_label(
+                                    finding.status == FindingStatus::Dismissed,
+                                    "Dismiss",
+                                )
+                                .clicked()
+                            {
+                                action = Some(DetailAction::SetStatus(
+                                    finding.id.clone(),
+                                    FindingStatus::Dismissed,
+                                ));
+                            }
+                            if ui
+                                .selectable_label(
+                                    finding.status == FindingStatus::Fixed,
+                                    "Mark Fixed",
+                                )
+                                .clicked()
+                            {
+                                action = Some(DetailAction::SetStatus(
+                                    finding.id.clone(),
+                                    FindingStatus::Fixed,
+                                ));
+                            }
+                            if finding.status != FindingStatus::Open
+                                && ui.button("Reopen").clicked()
+                            {
+                                action = Some(DetailAction::SetStatus(
+                                    finding.id.clone(),
+                                    FindingStatus::Open,
+                                ));
+                            }
+
+                            ui.separator();
+
+                            if ui.button("Copy for Agent").clicked() {
+                                let repo_hint = self.state.selected_pr().map(|p| p.url.as_str());
+                                let text = format_finding_for_agent(finding, repo_hint);
+                                action = Some(DetailAction::CopyForAgent(
+                                    finding.id.clone(),
+                                    text,
+                                ));
+                            }
+
+                            if ui
+                                .button("Publish to PR…")
+                                .on_hover_text("Review and confirm before posting to GitHub PR")
+                                .clicked()
+                            {
+                                action = Some(DetailAction::OpenPublish(finding.id.clone()));
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    ui.label(RichText::new(&finding.body).size(13.5));
+
+                    if let Some(suggestion) = &finding.suggestion {
+                        ui.add_space(10.0);
+                        Frame::default()
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 110, 82)))
+                            .corner_radius(6.0)
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("Suggested Fix")
+                                        .strong()
+                                        .color(Color32::from_rgb(104, 220, 146)),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(suggestion);
+                            });
+                    }
+
+                    if let Some(snippet) = &finding.snippet {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Referenced Diff Hunk — {} (lines {}-{})",
+                                snippet.path, snippet.start_line, snippet.end_line
+                            ))
+                            .strong()
+                            .color(Color32::from_rgb(245, 198, 74)),
+                        );
+                        ui.add_space(4.0);
+
+                        let active_entry_id = self.state.selected_entry_id.unwrap_or(0);
+                        let active_review_id = self
+                            .state
+                            .active_review()
+                            .map(|r| r.id.as_str())
+                            .unwrap_or("");
+                        let galley = cached_snippet_galley(
+                            &mut self.snippet_cache,
+                            ctx,
+                            active_entry_id,
+                            active_review_id,
+                            &finding.id,
+                            snippet,
+                        );
+
+                        Frame::default()
+                            .fill(BG_CODE)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(6.0)
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ScrollArea::horizontal()
+                                    .id_salt("inline_hunk_hscroll")
+                                    .show(ui, |ui| {
+                                        ui.label(galley);
+                                    });
+                            });
+                    }
+
+                    ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Per-Finding Agent Chat").strong().size(14.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::ComboBox::from_id_salt("chat_runner_selector")
+                                .selected_text(&self.state.chat_runner_id)
+                                .width(150.0)
+                                .show_ui(ui, |ui| {
+                                    for entry in &self.state.runner_catalog {
+                                        if entry.kind == RunnerKind::CustomCli {
+                                            continue;
+                                        }
+                                        let label = if entry.configured {
+                                            format!("{} (ready)", entry.id)
+                                        } else {
+                                            format!("{} (off)", entry.id)
+                                        };
+                                        if ui
+                                            .selectable_label(
+                                                self.state.chat_runner_id == entry.id,
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            next_chat_runner = Some(entry.id.clone());
+                                        }
+                                    }
+                                });
+                            ui.label(RichText::new("Runner:").small().color(TEXT_MUTED));
+                        });
+                    });
+                    ui.add_space(6.0);
+
                     let history = self.state.chat_for_finding(&finding.id);
                     if history.is_empty() {
                         ui.label(
@@ -814,24 +863,41 @@ impl PruenzliGuiApp {
                             .desired_width((ui.available_width() - 80.0).max(160.0))
                             .hint_text("Ask a question about this finding…"),
                     );
-                    let enter = edit.lost_focus()
-                        && ui.input(|i| {
-                            i.key_pressed(egui::Key::Enter)
-                                && !i.modifiers.shift
-                                && !i.modifiers.ctrl
-                                && !i.modifiers.alt
-                        });
+                    let non_empty = !self.state.chat_input.trim().is_empty();
+                    let enter = non_empty
+                        && edit.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.is_none());
                     let ask_btn = ui.add_enabled(
-                        !self.state.loading_initial
-                            && !chat_sending
-                            && !self.state.chat_input.trim().is_empty(),
+                        !self.state.loading_initial && !chat_sending && non_empty,
                         egui::Button::new(if chat_sending { "Asking…" } else { "Ask" }),
                     );
                     if enter || ask_btn.clicked() {
-                        self.state.trigger_chat_send(finding.id.clone());
+                        action = Some(DetailAction::SendChat(finding_id_for_chat));
                     }
                 });
             });
+
+        if let Some(runner) = next_chat_runner {
+            self.state.chat_runner_id = runner;
+        }
+        if let Some(act) = action {
+            match act {
+                DetailAction::SetStatus(fid, status) => {
+                    self.state.set_finding_status(&fid, status);
+                }
+                DetailAction::CopyForAgent(fid, text) => {
+                    ctx.copy_text(text);
+                    self.state.status_message =
+                        format!("Copied finding '{fid}' prompt to clipboard.");
+                }
+                DetailAction::OpenPublish(fid) => {
+                    self.state.open_publish_dialog_by_id(&fid);
+                }
+                DetailAction::SendChat(fid) => {
+                    self.state.trigger_chat_send(fid);
+                }
+            }
+        }
     }
 
     fn render_review_overview(&self, ui: &mut egui::Ui) {
@@ -893,8 +959,8 @@ impl PruenzliGuiApp {
     fn render_launch_modal(&mut self, ctx: &egui::Context) {
         let mut close = false;
         let mut run_clicked = false;
-        let catalog = self.state.runner_catalog.clone();
         let review_running = self.state.review_running();
+        let catalog = &self.state.runner_catalog;
 
         egui::Window::new("Review Pull Request")
             .collapsible(false)
@@ -914,25 +980,23 @@ impl PruenzliGuiApp {
                     ui.add_space(8.0);
 
                     ui.label(RichText::new("Runners").strong());
-                    for entry in &catalog {
+                    for entry in catalog {
                         if entry.kind == RunnerKind::CustomCli {
                             continue;
                         }
-                        let checked = dlg
-                            .selected_runners
-                            .entry(entry.id.clone())
-                            .or_insert(false);
-                        ui.horizontal(|ui| {
-                            ui.checkbox(checked, &entry.id);
-                            let badge = if entry.configured { "READY" } else { "OFF" };
-                            let color = if entry.configured {
-                                Color32::from_rgb(78, 204, 128)
-                            } else {
-                                TEXT_MUTED
-                            };
-                            ui.label(RichText::new(badge).small().strong().color(color));
-                            ui.label(RichText::new(&entry.detail).small().color(TEXT_MUTED));
-                        });
+                        if let Some(checked) = dlg.selected_runners.get_mut(&entry.id) {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(checked, &entry.id);
+                                let badge = if entry.configured { "READY" } else { "OFF" };
+                                let color = if entry.configured {
+                                    Color32::from_rgb(78, 204, 128)
+                                } else {
+                                    TEXT_MUTED
+                                };
+                                ui.label(RichText::new(badge).small().strong().color(color));
+                                ui.label(RichText::new(&entry.detail).small().color(TEXT_MUTED));
+                            });
+                        }
                     }
 
                     ui.add_space(8.0);
@@ -1040,7 +1104,10 @@ impl PruenzliGuiApp {
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Cancel").clicked() {
+                        if ui
+                            .add_enabled(!dlg.publishing, egui::Button::new("Cancel"))
+                            .clicked()
+                        {
                             close = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1075,26 +1142,45 @@ impl PruenzliGuiApp {
             self.state.confirm_and_publish();
         }
     }
+}
 
-    fn cached_snippet_galley(
-        &mut self,
-        ctx: &egui::Context,
-        key: SnippetCacheKey,
-        snippet: &pruenzli_core::review::DiffHunkSnippet,
-    ) -> Arc<egui::Galley> {
-        if let Some(cached) = &self.snippet_cache {
-            if cached.key == key {
-                return Arc::clone(&cached.galley);
-            }
+fn cached_snippet_galley(
+    cache: &mut Option<CachedSnippet>,
+    ctx: &egui::Context,
+    entry_id: u64,
+    review_id: &str,
+    finding_id: &str,
+    snippet: &pruenzli_core::review::DiffHunkSnippet,
+) -> Arc<egui::Galley> {
+    let dpi_bits = ctx.pixels_per_point().to_bits();
+    if let Some(cached) = cache.as_ref() {
+        let k = &cached.key;
+        if k.entry_id == entry_id
+            && k.review_id == review_id
+            && k.finding_id == finding_id
+            && k.path == snippet.path
+            && k.start_line == snippet.start_line
+            && k.end_line == snippet.end_line
+            && k.dpi_bits == dpi_bits
+        {
+            return Arc::clone(&cached.galley);
         }
-        let job = build_highlighted_snippet_job(snippet);
-        let galley = ctx.fonts(|f| f.layout_job(job));
-        self.snippet_cache = Some(CachedSnippet {
-            key,
-            galley: Arc::clone(&galley),
-        });
-        galley
     }
+    let job = build_highlighted_snippet_job(snippet);
+    let galley = ctx.fonts(|f| f.layout_job(job));
+    *cache = Some(CachedSnippet {
+        key: SnippetCacheKey {
+            entry_id,
+            review_id: review_id.to_string(),
+            finding_id: finding_id.to_string(),
+            path: snippet.path.clone(),
+            start_line: snippet.start_line,
+            end_line: snippet.end_line,
+            dpi_bits,
+        },
+        galley: Arc::clone(&galley),
+    });
+    galley
 }
 
 fn main() -> ExitCode {
@@ -1247,32 +1333,121 @@ mod tests {
 
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
-            let k1 = SnippetCacheKey {
-                entry_id: 1,
-                review_id: "rev-1".into(),
-                finding_id: "f-same".into(),
-                path: s1.path.clone(),
-                start_line: s1.start_line,
-                end_line: s1.end_line,
-                dpi_bits: ctx.pixels_per_point().to_bits(),
-            };
-            let g1 = app.cached_snippet_galley(ctx, k1.clone(), &s1);
-            let g1_again = app.cached_snippet_galley(ctx, k1, &s1);
+            let g1 = cached_snippet_galley(&mut app.snippet_cache, ctx, 1, "rev-1", "f-same", &s1);
+            let g1_again =
+                cached_snippet_galley(&mut app.snippet_cache, ctx, 1, "rev-1", "f-same", &s1);
             assert!(Arc::ptr_eq(&g1, &g1_again));
             assert!(g1.text().contains("old_v"));
 
-            let k2 = SnippetCacheKey {
-                entry_id: 2,
-                review_id: "rev-1".into(),
-                finding_id: "f-same".into(),
-                path: s2.path.clone(),
-                start_line: s2.start_line,
-                end_line: s2.end_line,
-                dpi_bits: ctx.pixels_per_point().to_bits(),
-            };
-            let g2 = app.cached_snippet_galley(ctx, k2, &s2);
+            let g2 = cached_snippet_galley(&mut app.snippet_cache, ctx, 2, "rev-1", "f-same", &s2);
             assert!(!Arc::ptr_eq(&g1, &g2));
             assert!(g2.text().contains("new_v"));
         });
+    }
+
+    #[test]
+    fn pr_card_buttons_are_clickable_without_outer_card_stealing_clicks() {
+        let ctx = egui::Context::default();
+        let screen = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 400.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut review_rect = None;
+        let mut delete_rect = None;
+        let mut title_rect = None;
+
+        // Pass 1: measure button and background rects inside the exact UiBuilder::sense card layout.
+        let _ = ctx.run(screen.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(("pr_card_test", 1u64))
+                        .sense(egui::Sense::click()),
+                    |ui| {
+                        ui.style_mut().interaction.selectable_labels = false;
+                        Frame::default()
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                title_rect = Some(ui.label("HerrLapsus/pruenzli #11").rect);
+                                ui.horizontal(|ui| {
+                                    review_rect = Some(ui.small_button("Review").rect);
+                                    delete_rect = Some(ui.small_button("Delete").rect);
+                                });
+                            });
+                    },
+                );
+            });
+        });
+
+        let click_at = |pt: egui::Pos2| {
+            let mut input = screen.clone();
+            input.events = vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let mut got = (false, false, false);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .id_salt(("pr_card_test", 1u64))
+                                .sense(egui::Sense::click()),
+                            |ui| {
+                                ui.style_mut().interaction.selectable_labels = false;
+                                Frame::default()
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.label("HerrLapsus/pruenzli #11");
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("Review").clicked() {
+                                                got.0 = true;
+                                            }
+                                            if ui.small_button("Delete").clicked() {
+                                                got.1 = true;
+                                            }
+                                        });
+                                    });
+                            },
+                        )
+                        .response;
+                    if resp.clicked() {
+                        got.2 = true;
+                    }
+                });
+            });
+            got
+        };
+
+        assert_eq!(
+            click_at(review_rect.unwrap().center()),
+            (true, false, false),
+            "Review button must receive clicks without outer card stealing them"
+        );
+        assert_eq!(
+            click_at(delete_rect.unwrap().center()),
+            (false, true, false),
+            "Delete button must receive clicks without outer card stealing them"
+        );
+        assert_eq!(
+            click_at(title_rect.unwrap().center()),
+            (false, false, true),
+            "Clicking card background must select the PR card"
+        );
     }
 }
