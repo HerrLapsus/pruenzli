@@ -17,5 +17,4 @@ path = "src/main.rs"
 pruenzli-core.workspace = true
 pruenzli-engine.workspace = true
 eframe.workspace = true
-rfd.workspace = true
 tokio.workspace = true

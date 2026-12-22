@@ -1,6 +1,6 @@
 # pruenzli — Living Codebase Guide
 
-> Study guide & exact module map for the pure-Rust `pruenzli` workspace (`v0.1.0`).
+> Study guide & exact module map for the pure-Rust `pruenzli` workspace (`v0.2.0`).
 
 ---
 
@@ -12,7 +12,7 @@ flowchart TD
   CLI --> ENG["pruenzli-engine (Tokio, git, gh, HTTP, store, editor)"]
   TUI["pruenzli-tui (ratatui + crossterm)"] --> CORE
   TUI --> ENG
-  GUI["pruenzli-gui (eframe/egui + rfd)"] --> CORE
+  GUI["pruenzli-gui (3-column PR eframe/egui)"] --> CORE
   GUI --> ENG
   ENG --> CORE
 ```
@@ -33,16 +33,16 @@ flowchart TD
 | --- | --- |
 | `proc.rs` | Shell-free `run_command_argv` (Windows `CREATE_NO_WINDOW`, Unix `process_group(0)` / Windows `taskkill /T /F`, single overall deadline + pipe-drain grace, `AbortOnDrop`, `overflow_fut`), `resolve_executable_path`, `resolve_safe_custom_executable`, `strip_windows_verbatim_prefix`, `redact_secrets`. |
 | `git.rs` | Cross-platform `is_absolute_path`, `validate_repo_dir`, `resolve_git_toplevel`, `load_local_diff` (with `--` terminator), streaming bounded `read_repo_file_bounded`, symlink-contained `load_context_docs`. |
-| `github.rs` | Read-only `load_pr`, explicitly confirmed `publish_pr_comment` (`--body-file -` via stdin), `check_post_merge` (short-SHA expansion + 2 MB bounded `--log-failed` excerpt). |
-| `runner.rs` | `discover_runner_catalog`, `execute_prompt` across `claude`, `codex`, `gemini-cli`, opt-in `custom-cli`, and official HTTPS APIs (`anthropic`, `openai`, `gemini`, `openai-compat`) with `redirect::Policy::none()` and 4 MB streaming body caps. |
-| `orchestrator.rs` | `run_dry_run`, bounded `Semaphore` + `JoinSet` `run_review` with per-facet routing (`REQ-RUN-03`), live `ProgressEvent` channel, `spawn_blocking` FS offload, and `chat_about_finding`. |
-| `store.rs` | `StateStore` — mutex-serialized atomic temp-file + `sync_all()` + `fs::rename` persistence under OS app-data dir (`PRUENZLI_STATE_DIR`), storing per-repo `settled_ids`, bounded reviews (20), and bounded finding chats (40 turns). |
+| `github.rs` | Read-only `load_pr` & `fetch_pr_metadata_by_url` (supporting URL-only remote PRs in a private empty neutral CWD), explicitly confirmed `publish_pr_comment` (`--body-file -` via stdin), `check_post_merge` (short-SHA expansion + 2 MB bounded `--log-failed` excerpt). |
+| `runner.rs` | `discover_runner_catalog`, `execute_prompt` across `claude`, `codex` (with `--skip-git-repo-check` in URL-only mode), `gemini-cli`, opt-in `custom-cli`, and official HTTPS APIs (`anthropic`, `openai`, `gemini`, `openai-compat`) with `redirect::Policy::none()`, 4 MB streaming body caps, and redact-before-truncate stdout/stderr failure details. |
+| `orchestrator.rs` | `run_dry_run`, bounded `Semaphore` + `JoinSet` `run_review` with per-facet routing (`REQ-RUN-03`), URL-only remote PR mode (private empty neutral CWD, custom runners disabled), live `ProgressEvent` channel, `spawn_blocking` FS offload, and `chat_about_finding`. |
+| `store.rs` | `StateStore` (`state.json` for CLI/TUI repo history + settled IDs) and reduced `GuiPrStore` (`gui-prs.json` for 3-column GUI PR list + latest review + chats until deleted), both sharing mutex-serialized atomic writes (`0o700`/`0o600`, 32 MB read/write caps, 16 KB per-message chat cap) plus `ensure_neutral_cwd()`. |
 | `editor.rs` | Safe `$VISUAL`/`$EDITOR` launcher (`resolve_editor_plan`, `launch_editor_detached`, `launch_editor_from_tui`) with repo-containment verification, Win32 quote parsing, multi-IDE line-jump args, and Unix background zombie reaping. |
 
 ### Thin Frontends (`INV-01`)
 - **`crates/pruenzli-cli/src/main.rs`**: Subcommands `review`, `post-merge`, `comment`, `runners`, `settled`, `version`, `help` + CI dogfooding.
-- **`crates/pruenzli-tui/src/{main.rs,ui.rs,sanitize.rs}`**: In-process `ratatui` TUI with 7-bit/8-bit ANSI & BiDi sanitizer, epoch-isolated async callbacks, FIFO store writer, RAII `TerminalGuard`, syntax-highlighted inline hunks, `$EDITOR` suspend/resume, Publish confirmation modal, Post-Merge modal, Chat modal, and Repo Switcher.
-- **`crates/pruenzli-gui/src/{main.rs,state.rs,theme.rs}`**: In-process `eframe`/`egui` native desktop app with `rfd::AsyncFileDialog` native OS folder picker, per-facet model routing editor, cached syntax-highlighted `LayoutJob` inline hunks, interactive chat, explicit Publish confirmation modal, and Post-Merge CI panel.
+- **`crates/pruenzli-tui/src/{main.rs,ui.rs,sanitize.rs}`**: In-process `ratatui` TUI for local repositories with 7-bit/8-bit ANSI & BiDi sanitizer, epoch-isolated async callbacks, FIFO store writer, RAII `TerminalGuard`, syntax-highlighted inline hunks, `$EDITOR` suspend/resume, Publish confirmation modal, Post-Merge modal, Chat modal, and Repo Switcher.
+- **`crates/pruenzli-gui/src/{main.rs,state.rs,theme.rs}`**: Streamlined 3-column one-shot PR Desktop GUI (`eframe`/`egui`): Column 1 **PR List** (quick-add by GitHub PR URL + `Review` / `Delete`), Column 2 **Findings List** (facet/runner/consensus/settled filters), Column 3 **Finding Details + cached `Arc<Galley>` syntax-highlighted inline hunk + Per-Finding Chat**, lightweight Launch Dialog, explicit Publish confirmation modal, monotonic `entry_id` isolation, and reduced `GuiPrStore` persistence. *(See tag `v0.1.0` for the earlier full local-repo desktop workbench reference.)*
 
 ---
 
@@ -78,6 +78,6 @@ sequenceDiagram
 
 - **Pure/Impure Crate Seam (`INV-02`/`INV-03`)**: `pruenzli-core` has zero I/O crates, making every diff parser, YAML parser, consensus merger, prompt sanitizer, and syntax highlighter trivially unit-testable in 0.00s.
 - **Bounded Async Fan-Out (`orchestrator.rs`)**: `Arc<Semaphore>` + `JoinSet` + `HashMap<tokio::task::Id, (Facet, String)>` for panic-safe parallel execution with live `mpsc::UnboundedSender<ProgressEvent>` streaming.
-- **Epoch-Gated UI State (`pruenzli-tui` & `pruenzli-gui`)**: Every repo switch increments `repo_epoch: u64`; stale async callbacks persist under their captured `origin_repo` via a serialized FIFO `StoreWriteOp` worker without corrupting the newly selected repository's UI state.
+- **Epoch / Entry-ID-Gated UI State (`pruenzli-tui` & `pruenzli-gui`)**: `pruenzli-tui` increments `repo_epoch: u64` on every repo switch, while `pruenzli-gui` assigns a monotonic `entry_id: u64` per added PR entry (so deleting and re-adding a PR never accepts stale async completions), both backed by serialized FIFO persistence workers.
 - **Zero-Allocation Token Slicing (`highlight.rs`)**: `highlight_line<'a>(lang, &'a str) -> Vec<Token<'a>>` borrows slices directly from the input line with a round-trip invariant verified by tests.
 - **RAII Terminal Safety (`pruenzli-tui/src/main.rs`)**: `TerminalGuard` + panic hook always restore raw mode, leave alternate screen, and re-show the cursor.
