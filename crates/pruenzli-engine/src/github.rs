@@ -3,8 +3,10 @@
 
 use crate::git::expand_commit_sha_local;
 use crate::proc::{redact_secrets, run_command_argv, ProcOptions};
+use crate::runner::redact_and_bound_cli_detail;
+use crate::store::ensure_neutral_cwd;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Maximum PR diff bytes read from `gh pr diff` (8 MB).
 const MAX_PR_DIFF_BYTES: usize = 8 * 1024 * 1024;
@@ -79,6 +81,77 @@ fn is_valid_github_slug(seg: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
+fn strip_github_prefix(raw: &str) -> Option<&str> {
+    for prefix in ["https://github.com/", "https://www.github.com/"] {
+        if raw.len() >= prefix.len()
+            && raw.is_char_boundary(prefix.len())
+            && raw[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            return Some(&raw[prefix.len()..]);
+        }
+    }
+    None
+}
+
+fn is_allowed_pr_subpath(rest: &[&str]) -> bool {
+    match rest {
+        [] | [""] => true,
+        [tab] | [tab, ""] => matches!(*tab, "files" | "commits" | "checks" | "changes"),
+        ["commits", sha] | ["commits", sha, ""] => {
+            !sha.is_empty() && sha.len() <= 64 && sha.chars().all(|c| c.is_ascii_hexdigit())
+        }
+        _ => false,
+    }
+}
+
+/// Validate and parse a full GitHub PR URL (`https://github.com/<owner>/<repo>/pull/<n>`),
+/// tolerating copied browser tabs (`/files`, `/commits`, `/checks`, `/changes`, `?query`, `#frag`).
+/// Returns `(canonical_url, "owner/repo", number)`.
+pub fn parse_pr_url(raw: &str) -> Result<(String, String, u64), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err("PR URL cannot be empty or exceed 512 chars".to_string());
+    }
+    if trimmed.starts_with('-') || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(
+            "invalid PR URL (must not start with '-' or contain whitespace/control chars)"
+                .to_string(),
+        );
+    }
+
+    let safe_display = redact_secrets(trimmed);
+    let Some(rest) = strip_github_prefix(trimmed) else {
+        return Err(format!(
+            "invalid PR URL '{safe_display}' (expected https://github.com/<owner>/<repo>/pull/<n>)"
+        ));
+    };
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let parts: Vec<&str> = without_query.split('/').collect();
+    if parts.len() >= 4
+        && parts[2] == "pull"
+        && is_valid_github_slug(parts[0])
+        && is_valid_github_slug(parts[1])
+        && !parts[3].is_empty()
+        && parts[3].chars().all(|c| c.is_ascii_digit())
+        && is_allowed_pr_subpath(&parts[4..])
+    {
+        let num: u64 = parts[3]
+            .parse()
+            .map_err(|_| format!("invalid PR number in URL '{safe_display}'"))?;
+        if num == 0 {
+            return Err("PR number must be >= 1".to_string());
+        }
+        let slug = format!("{}/{}", parts[0], parts[1]);
+        let canonical = format!("https://github.com/{slug}/pull/{num}");
+        return Ok((canonical, slug, num));
+    }
+
+    Err(format!(
+        "invalid PR URL '{safe_display}' (expected https://github.com/<owner>/<repo>/pull/<n>)"
+    ))
+}
+
 /// Validate a PR reference (`123`, `#123`, or `https://github.com/owner/repo/pull/123`).
 pub fn normalize_pr_ref(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -86,45 +159,57 @@ pub fn normalize_pr_ref(raw: &str) -> Result<String, String> {
         return Err("PR reference cannot be empty or exceed 512 chars".to_string());
     }
     if trimmed.starts_with('-') || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(format!("invalid PR reference '{trimmed}'"));
+        return Err(
+            "invalid PR reference (must not start with '-' or contain whitespace/control chars)"
+                .to_string(),
+        );
     }
 
     let stripped = trimmed.strip_prefix('#').unwrap_or(trimmed);
     if !stripped.is_empty() && stripped.chars().all(|c| c.is_ascii_digit()) {
         let num: u64 = stripped
             .parse()
-            .map_err(|_| format!("invalid PR number '{trimmed}'"))?;
+            .map_err(|_| format!("invalid PR number '{}'", redact_secrets(trimmed)))?;
         if num == 0 {
             return Err("PR number must be >= 1".to_string());
         }
         return Ok(num.to_string());
     }
 
-    if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
-        let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() >= 4
-            && parts[2] == "pull"
-            && is_valid_github_slug(parts[0])
-            && is_valid_github_slug(parts[1])
-            && !parts[3].is_empty()
-            && parts[3].chars().all(|c| c.is_ascii_digit())
-        {
-            let num: u64 = parts[3]
-                .parse()
-                .map_err(|_| format!("invalid PR number in URL '{trimmed}'"))?;
-            if num == 0 {
-                return Err("PR number must be >= 1".to_string());
-            }
-            return Ok(format!(
-                "https://github.com/{}/{}/pull/{num}",
-                parts[0], parts[1]
-            ));
-        }
+    if let Ok((canonical, _, _)) = parse_pr_url(trimmed) {
+        return Ok(canonical);
     }
 
     Err(format!(
-        "invalid PR reference '{trimmed}' (expected a PR number like 42 or a https://github.com/<owner>/<repo>/pull/<n> URL)"
+        "invalid PR reference '{}' (expected a PR number like 42 or a https://github.com/<owner>/<repo>/pull/<n> URL)",
+        redact_secrets(trimmed)
     ))
+}
+
+async fn resolve_gh_cwd(repo_dir: &Path, safe_ref: &str) -> Result<PathBuf, String> {
+    if !repo_dir.as_os_str().is_empty() {
+        return Ok(repo_dir.to_path_buf());
+    }
+    if !safe_ref.starts_with("https://github.com/") {
+        return Err(
+            "a full GitHub PR URL is required when running without a local repository".to_string(),
+        );
+    }
+    tokio::task::spawn_blocking(ensure_neutral_cwd)
+        .await
+        .map_err(|e| format!("failed preparing neutral cwd: {e}"))?
+}
+
+fn gh_error_detail(out: &crate::proc::ProcOutput) -> String {
+    let err = out.stderr.trim();
+    if !err.is_empty() {
+        return redact_and_bound_cli_detail(err);
+    }
+    let stdout = out.stdout.trim();
+    if !stdout.is_empty() {
+        return redact_and_bound_cli_detail(stdout);
+    }
+    "(no output)".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -168,20 +253,31 @@ struct GhWorkflowRun {
     url: String,
 }
 
+/// Fetch PR metadata read-only by full GitHub PR URL without requiring a local Git checkout.
+pub async fn fetch_pr_metadata_by_url(
+    pr_url: &str,
+    timeout_secs: u64,
+) -> Result<PrMetadata, String> {
+    let (canonical, _, _) = parse_pr_url(pr_url)?;
+    fetch_pr_metadata(Path::new(""), &canonical, timeout_secs).await
+}
+
 /// Fetch PR metadata and unified diff read-only via `gh`.
+/// When `repo_dir` is empty, `pr_ref` must be a full `https://github.com/<owner>/<repo>/pull/<n>` URL.
 pub async fn load_pr(
     repo_dir: &Path,
     pr_ref: &str,
     timeout_secs: u64,
 ) -> Result<PrDiffLoad, String> {
     let safe_ref = normalize_pr_ref(pr_ref)?;
+    let cwd = resolve_gh_cwd(repo_dir, &safe_ref).await?;
     let meta = fetch_pr_metadata(repo_dir, &safe_ref, timeout_secs).await?;
 
     let diff_out = run_command_argv(
         "gh",
         &["pr".to_string(), "diff".to_string(), safe_ref],
         ProcOptions {
-            cwd: Some(repo_dir),
+            cwd: Some(&cwd),
             stdin: None,
             timeout_secs: timeout_secs.max(30),
             max_stdout_bytes: MAX_PR_DIFF_BYTES,
@@ -194,7 +290,7 @@ pub async fn load_pr(
         return Err(format!(
             "gh pr diff failed (exit {}): {}",
             diff_out.exit_code,
-            redact_secrets(diff_out.stderr.trim())
+            gh_error_detail(&diff_out)
         ));
     }
 
@@ -210,6 +306,7 @@ async fn fetch_pr_metadata(
     safe_ref: &str,
     timeout_secs: u64,
 ) -> Result<PrMetadata, String> {
+    let cwd = resolve_gh_cwd(repo_dir, safe_ref).await?;
     let out = run_command_argv(
         "gh",
         &[
@@ -220,7 +317,7 @@ async fn fetch_pr_metadata(
             "number,url,title,body,baseRefName,headRefOid,state,mergeCommit".to_string(),
         ],
         ProcOptions {
-            cwd: Some(repo_dir),
+            cwd: Some(&cwd),
             stdin: None,
             timeout_secs: timeout_secs.min(60),
             max_stdout_bytes: 512 * 1024,
@@ -233,7 +330,7 @@ async fn fetch_pr_metadata(
         return Err(format!(
             "gh pr view '{safe_ref}' failed (exit {}): {}",
             out.exit_code,
-            redact_secrets(out.stderr.trim())
+            gh_error_detail(&out)
         ));
     }
 
@@ -273,6 +370,7 @@ pub async fn publish_pr_comment(
         );
     }
     let safe_ref = normalize_pr_ref(pr_ref)?;
+    let cwd = resolve_gh_cwd(repo_dir, &safe_ref).await?;
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return Err("PR comment body cannot be empty".to_string());
@@ -290,7 +388,7 @@ pub async fn publish_pr_comment(
             safe_ref,
         ],
         ProcOptions {
-            cwd: Some(repo_dir),
+            cwd: Some(&cwd),
             stdin: Some(bounded.as_bytes()),
             timeout_secs: timeout_secs.min(60),
             max_stdout_bytes: 64 * 1024,
@@ -303,7 +401,7 @@ pub async fn publish_pr_comment(
         return Err(format!(
             "gh pr comment failed (exit {}): {}",
             out.exit_code,
-            redact_secrets(out.stderr.trim())
+            gh_error_detail(&out)
         ));
     }
 
@@ -322,6 +420,9 @@ pub async fn check_post_merge(
     target: &str,
     timeout_secs: u64,
 ) -> Result<PostMergeStatus, String> {
+    if repo_dir.as_os_str().is_empty() {
+        return Err("check_post_merge requires a local repository directory".to_string());
+    }
     let trimmed = target.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
         return Err(format!("invalid post-merge target '{target}'"));
@@ -376,7 +477,7 @@ pub async fn check_post_merge(
         return Err(format!(
             "gh run list --commit {commit_sha} failed (exit {}): {}",
             runs_out.exit_code,
-            redact_secrets(runs_out.stderr.trim())
+            gh_error_detail(&runs_out)
         ));
     }
 
@@ -615,14 +716,67 @@ mod tests {
         assert_eq!(normalize_pr_ref("42").unwrap(), "42");
         assert_eq!(normalize_pr_ref("#42").unwrap(), "42");
         assert_eq!(
-            normalize_pr_ref("https://github.com/HerrLapsus/pruenzli/pull/6/files").unwrap(),
+            normalize_pr_ref("https://github.com/HerrLapsus/pruenzli/pull/6/files?w=1#diff-1")
+                .unwrap(),
             "https://github.com/HerrLapsus/pruenzli/pull/6"
         );
+        assert_eq!(
+            parse_pr_url("HTTPS://GitHub.com/HerrLapsus/pruenzli/pull/12/files#top").unwrap(),
+            (
+                "https://github.com/HerrLapsus/pruenzli/pull/12".into(),
+                "HerrLapsus/pruenzli".into(),
+                12
+            )
+        );
+        assert_eq!(
+            parse_pr_url("https://www.github.com/HerrLapsus/pruenzli/pull/12/")
+                .unwrap()
+                .2,
+            12
+        );
+        assert!(
+            parse_pr_url("https://github.com/HerrLapsus/pruenzli/pull/12/../../issues/9").is_err()
+        );
+        assert!(parse_pr_url("https://github.com/HerrLapsus/pruenzli/pull/12/arbitrary").is_err());
+        assert!(parse_pr_url("42").is_err());
+        let ctrl_err = parse_pr_url("https://github.com/o/r/pull/1\x1b[31m").unwrap_err();
+        assert!(!ctrl_err.contains('\x1b'));
+        let cred_err =
+            parse_pr_url("https://user:ghp_1234567890abcdef@github.com/o/r/pull/1").unwrap_err();
+        assert!(!cred_err.contains("ghp_1234567890abcdef"));
         assert!(normalize_pr_ref("0").is_err());
         assert!(normalize_pr_ref("https://github.com/HerrLapsus/pruenzli/pull/0").is_err());
         assert!(normalize_pr_ref("https://github.com/../pruenzli/pull/6").is_err());
         assert!(normalize_pr_ref("--web").is_err());
         assert!(normalize_pr_ref("https://evil.example/a/b/pull/1").is_err());
+    }
+
+    #[tokio::test]
+    async fn url_only_load_publish_and_post_merge_reject_missing_repo_or_bare_pr_numbers() {
+        let err = load_pr(Path::new(""), "42", 10).await.unwrap_err();
+        assert!(err.contains("full GitHub PR URL"));
+        let err2 = publish_pr_comment(Path::new(""), "42", "hi", true, 10)
+            .await
+            .unwrap_err();
+        assert!(err2.contains("full GitHub PR URL"));
+        let err3 = check_post_merge(Path::new(""), "42", 10).await.unwrap_err();
+        assert!(err3.contains("local repository"));
+        let err4 = fetch_pr_metadata_by_url("42", 10).await.unwrap_err();
+        assert!(err4.contains("invalid PR URL"));
+    }
+
+    #[test]
+    fn gh_error_detail_redacts_secrets_across_512_byte_boundary() {
+        let out = crate::proc::ProcOutput {
+            exit_code: 1,
+            stdout: format!("{} ghp_1234567890abcdef1234567890 tail", "a".repeat(506)),
+            stderr: String::new(),
+            stdout_truncated: false,
+        };
+        let detail = gh_error_detail(&out);
+        assert!(!detail.contains("ghp_"));
+        assert!(!detail.contains("1234567890"));
+        assert!(detail.ends_with("..."));
     }
 
     #[tokio::test]
