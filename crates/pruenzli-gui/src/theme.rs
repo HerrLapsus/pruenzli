@@ -4,7 +4,6 @@ use eframe::egui::{self, Color32, FontId, Stroke, TextFormat, Visuals};
 use pruenzli_core::diff::truncate_utf8;
 use pruenzli_core::highlight::{detect_language, highlight_line, TokenKind};
 use pruenzli_core::review::{DiffHunkSnippet, DiffLineKind, FindingStatus, Severity, VerdictKind};
-use pruenzli_engine::github::PostMergeState;
 
 /// Cap individual diff lines before highlighting so minified files never drop frames.
 const MAX_HIGHLIGHT_LINE_BYTES: usize = 512;
@@ -61,15 +60,6 @@ pub const fn status_color(status: FindingStatus) -> Color32 {
         FindingStatus::Accepted => Color32::from_rgb(245, 198, 74),
         FindingStatus::Dismissed => Color32::from_rgb(130, 140, 158),
         FindingStatus::Fixed => Color32::from_rgb(78, 204, 128),
-    }
-}
-
-pub const fn post_merge_color(state: PostMergeState) -> Color32 {
-    match state {
-        PostMergeState::Pass => Color32::from_rgb(78, 204, 128),
-        PostMergeState::Fail => Color32::from_rgb(255, 96, 106),
-        PostMergeState::Pending => Color32::from_rgb(245, 198, 74),
-        PostMergeState::Unknown => Color32::from_rgb(148, 160, 180),
     }
 }
 

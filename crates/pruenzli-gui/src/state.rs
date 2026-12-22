@@ -1,32 +1,64 @@
-//! Epoch-isolated Desktop GUI state, FIFO persistence worker, and async task dispatch.
+//! Reduced one-shot PR-list state, monotonic `entry_id` isolation, FIFO `GuiPrStore` persistence,
+//! and async task dispatch for the 3-column Desktop GUI.
 
-use pruenzli_core::config::parse_route_override;
 use pruenzli_core::render::format_pr_comment;
 use pruenzli_core::review::{
     ChatMessage, ChatRole, Facet, Finding, FindingStatus, QualityBar, ReviewResult, RunnerKind,
 };
-use pruenzli_engine::editor::{launch_editor_detached, resolve_editor_plan};
-use pruenzli_engine::git::{load_repo_config, resolve_git_toplevel, validate_repo_dir};
-use pruenzli_engine::github::{check_post_merge, publish_pr_comment, PostMergeStatus};
+use pruenzli_engine::github::{fetch_pr_metadata_by_url, parse_pr_url, publish_pr_comment};
 use pruenzli_engine::orchestrator::{
     chat_about_finding, run_review, ProgressEvent, ReviewRequest, DEFAULT_CONTEXT_BUDGET_BYTES,
     DEFAULT_DIFF_BUDGET_BYTES, DEFAULT_MAX_CONCURRENCY, DEFAULT_TIMEOUT_SECS,
 };
 use pruenzli_engine::proc::redact_secrets;
 use pruenzli_engine::runner::{discover_runner_catalog, RunnerCatalogEntry};
-use pruenzli_engine::store::StateStore;
+use pruenzli_engine::store::{GuiPrEntry, GuiPrStore};
 use std::collections::BTreeMap;
-use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tokio::sync::mpsc;
 
-const MAX_IN_MEMORY_REVIEWS: usize = 20;
+const MAX_GUI_PRS: usize = 50;
 const MAX_IN_MEMORY_CHAT_TURNS: usize = 40;
 
+/// In-memory PR item tracked in Column 1 with a monotonic `entry_id` so delete-then-readd
+/// can never accept stale async completions from a deleted instance.
+#[derive(Debug, Clone)]
+pub struct PrItem {
+    pub entry_id: u64,
+    pub url: String,
+    pub repo_slug: String,
+    pub number: u64,
+    pub title: Option<String>,
+    pub loading_title: bool,
+    pub review: Option<ReviewResult>,
+    pub finding_chats: BTreeMap<String, Vec<ChatMessage>>,
+}
+
+impl PrItem {
+    pub fn display_slug(&self) -> String {
+        format!("{} #{}", self.repo_slug, self.number)
+    }
+}
+
+/// Lightweight launch dialog opened when clicking "Review" on a PR in Column 1.
+#[derive(Debug, Clone)]
+pub struct LaunchDialog {
+    pub entry_id: u64,
+    pub pr_url: String,
+    pub pr_label: String,
+    pub pr_title: Option<String>,
+    pub bar: QualityBar,
+    pub enabled_facets: BTreeMap<Facet, bool>,
+    pub selected_runners: BTreeMap<String, bool>,
+    pub extra_hint: String,
+    pub error: Option<String>,
+}
+
+/// Explicit confirmation modal for publishing a single finding to a GitHub PR (`REQ-GH-01`).
 #[derive(Debug, Clone)]
 pub struct PublishDialog {
+    pub entry_id: u64,
     pub req_id: u64,
-    pub repo_dir: String,
     pub pr_ref: String,
     pub body: String,
     pub confirmed: bool,
@@ -34,184 +66,110 @@ pub struct PublishDialog {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct PostMergeStateUi {
-    pub open: bool,
-    pub target_input: String,
-    pub loading: bool,
-    pub active_req_id: u64,
-    pub result: Option<PostMergeStatus>,
-    pub error: Option<String>,
-}
-
-impl Default for PostMergeStateUi {
-    fn default() -> Self {
-        Self {
-            open: false,
-            target_input: "HEAD".to_string(),
-            loading: false,
-            active_req_id: 0,
-            result: None,
-            error: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct LauncherUi {
-    pub open: bool,
-    pub base_ref: String,
-    pub pr_ref: String,
-    pub committed_only: bool,
-    pub bar: QualityBar,
-    pub enabled_facets: BTreeMap<Facet, bool>,
-    pub selected_runners: BTreeMap<String, bool>,
-    /// Per-facet model routing overrides (`REQ-RUN-03`): facet -> `runner1+runner2` string.
-    pub facet_route_inputs: BTreeMap<Facet, String>,
-    pub extra_hint: String,
-    pub allow_custom_runners: bool,
-    pub standing_hints: Vec<String>,
-    pub error: Option<String>,
-}
-
-impl Default for LauncherUi {
-    fn default() -> Self {
-        let mut enabled_facets = BTreeMap::new();
-        let mut facet_route_inputs = BTreeMap::new();
-        for f in Facet::ALL {
-            enabled_facets.insert(f, true);
-            facet_route_inputs.insert(f, String::new());
-        }
-        Self {
-            open: false,
-            base_ref: "main".to_string(),
-            pr_ref: String::new(),
-            committed_only: false,
-            bar: QualityBar::Standard,
-            enabled_facets,
-            selected_runners: BTreeMap::new(),
-            facet_route_inputs,
-            extra_hint: String::new(),
-            allow_custom_runners: false,
-            standing_hints: Vec::new(),
-            error: None,
-        }
-    }
-}
-
 pub enum StoreWriteOp {
-    SetLastRepo(String),
-    RecordReview(Box<ReviewResult>),
+    UpsertPr {
+        url: String,
+        repo_slug: String,
+        number: u64,
+        title: Option<String>,
+    },
+    DeletePr {
+        url: String,
+    },
+    SetPrReview {
+        url: String,
+        review: Box<ReviewResult>,
+    },
     SetFindingStatus {
-        epoch: u64,
+        entry_id: u64,
         seq: u64,
-        repo_dir: String,
-        review_id: String,
+        url: String,
         finding_id: String,
         status: FindingStatus,
     },
     AppendChat {
-        repo_dir: String,
+        url: String,
         finding_id: String,
         messages: Vec<ChatMessage>,
-    },
-    ClearSettled {
-        epoch: u64,
-        repo_dir: String,
     },
 }
 
 pub enum GuiMsg {
-    FolderPicked {
-        epoch: u64,
-        path: Option<String>,
-    },
-    RepoLoaded {
-        epoch: u64,
-        repo_dir: String,
-        reviews: Vec<ReviewResult>,
-        settled_ids: Vec<String>,
-        finding_chats: BTreeMap<String, Vec<ChatMessage>>,
+    InitialLoaded {
+        prs: Vec<GuiPrEntry>,
         catalog: Vec<RunnerCatalogEntry>,
-        default_bar: QualityBar,
-        default_facets: Vec<Facet>,
-        default_routes: BTreeMap<Facet, String>,
-        standing_hints: Vec<String>,
         warning: Option<String>,
     },
-    RepoLoadError {
-        epoch: u64,
-        error: String,
+    TitleLoaded {
+        entry_id: u64,
+        result: Result<String, String>,
     },
     ReviewProgress {
-        epoch: u64,
+        entry_id: u64,
+        run_id: u64,
         event: ProgressEvent,
     },
     ReviewDone {
-        epoch: u64,
+        entry_id: u64,
+        run_id: u64,
         result: Result<ReviewResult, String>,
     },
     ChatDone {
-        epoch: u64,
-        origin_repo: String,
+        entry_id: u64,
+        chat_id: u64,
         finding_id: String,
         result: Result<ChatMessage, String>,
     },
     PublishDone {
-        epoch: u64,
+        entry_id: u64,
         req_id: u64,
         result: Result<String, String>,
     },
-    PostMergeDone {
-        epoch: u64,
-        req_id: u64,
-        result: Result<PostMergeStatus, String>,
-    },
     StatusSaved {
-        epoch: u64,
+        entry_id: u64,
         seq: u64,
         result: Result<Option<ReviewResult>, String>,
-    },
-    SettledCleared {
-        epoch: u64,
-        result: Result<usize, String>,
-    },
-    EditorDone {
-        epoch: u64,
-        message: String,
     },
 }
 
 pub struct GuiState {
-    pub repo_dir: String,
-    pub repo_input: String,
-    pub verified_repo_dir: Option<PathBuf>,
-    pub repo_epoch: u64,
-    pub repo_loading: bool,
-    pub folder_picker_open: bool,
-    pub post_merge_req_seq: u64,
-    pub publish_req_seq: u64,
-    pub status_save_seq: u64,
-    pub reviews: Vec<ReviewResult>,
-    pub active_review_idx: usize,
-    pub settled_ids: Vec<String>,
-    pub finding_chats: BTreeMap<String, Vec<ChatMessage>>,
-    pub runner_catalog: Vec<RunnerCatalogEntry>,
+    pub loading_initial: bool,
+    pub pending_cli_pr: Option<String>,
+    pub next_entry_id: u64,
+    pub prs: Vec<PrItem>,
+    pub selected_entry_id: Option<u64>,
+    pub pr_url_input: String,
+    pub pr_url_error: Option<String>,
+
+    // Column 2 (Findings) filters & selection
     pub selected_finding_id: Option<String>,
     pub facet_filter: Option<Facet>,
     pub runner_filter: Option<String>,
     pub consensus_only: bool,
     pub show_settled: bool,
-    pub launcher: LauncherUi,
-    pub post_merge: PostMergeStateUi,
+
+    // Column 3 (Chat) & dialogs
+    pub runner_catalog: Vec<RunnerCatalogEntry>,
+    pub default_bar: QualityBar,
+    pub default_facets: BTreeMap<Facet, bool>,
+    pub default_runners: BTreeMap<String, bool>,
+    pub launch_dialog: Option<LaunchDialog>,
     pub publish_dialog: Option<PublishDialog>,
-    pub chat_input: String,
-    pub chat_runner_id: String,
-    pub chat_sending: bool,
-    pub review_running: bool,
+    pub publish_req_seq: u64,
+    pub status_save_seq: u64,
+
+    // Active review & chat tracking
+    pub active_review: Option<(u64, u64)>, // (entry_id, run_id)
+    pub review_run_seq: u64,
     pub progress_completed: usize,
     pub progress_total: usize,
     pub progress_label: String,
+
+    pub chat_input: String,
+    pub chat_runner_id: String,
+    pub active_chat: Option<(u64, u64)>, // (entry_id, chat_id)
+    pub chat_req_seq: u64,
+
     pub status_message: String,
     pub tx: mpsc::UnboundedSender<GuiMsg>,
     pub rx: mpsc::UnboundedReceiver<GuiMsg>,
@@ -222,8 +180,7 @@ pub struct GuiState {
 
 impl GuiState {
     pub fn new(
-        initial_repo: Option<String>,
-        base_ref: String,
+        initial_pr_url: Option<String>,
         rt: tokio::runtime::Handle,
         repaint_cb: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
@@ -234,128 +191,192 @@ impl GuiState {
         let worker_repaint = repaint_cb.clone();
         rt.spawn_blocking(move || {
             while let Some(op) = store_rx.blocking_recv() {
-                let Ok(store) = StateStore::open_default() else {
-                    match op {
-                        StoreWriteOp::SetFindingStatus { epoch, seq, .. } => {
-                            send_msg(
-                                &worker_tx,
-                                &worker_repaint,
-                                GuiMsg::StatusSaved {
-                                    epoch,
-                                    seq,
-                                    result: Err("could not open state store".to_string()),
-                                },
-                            );
-                        }
-                        StoreWriteOp::ClearSettled { epoch, .. } => {
-                            send_msg(
-                                &worker_tx,
-                                &worker_repaint,
-                                GuiMsg::SettledCleared {
-                                    epoch,
-                                    result: Err("could not open state store".to_string()),
-                                },
-                            );
-                        }
-                        _ => {}
-                    }
-                    continue;
-                };
-                match op {
-                    StoreWriteOp::SetLastRepo(repo_dir) => {
-                        let _ = store.set_last_repo(&repo_dir);
-                    }
-                    StoreWriteOp::RecordReview(review) => {
-                        let _ = store.record_review(&review);
-                    }
-                    StoreWriteOp::SetFindingStatus {
-                        epoch,
-                        seq,
-                        repo_dir,
-                        review_id,
-                        finding_id,
-                        status,
-                    } => {
-                        let res =
-                            store.set_finding_status(&repo_dir, &review_id, &finding_id, status);
+                let Ok(store) = GuiPrStore::open_default() else {
+                    if let StoreWriteOp::SetFindingStatus { entry_id, seq, .. } = op {
                         send_msg(
                             &worker_tx,
                             &worker_repaint,
                             GuiMsg::StatusSaved {
-                                epoch,
+                                entry_id,
+                                seq,
+                                result: Err("could not open GUI PR state store".to_string()),
+                            },
+                        );
+                    }
+                    continue;
+                };
+                match op {
+                    StoreWriteOp::UpsertPr {
+                        url,
+                        repo_slug,
+                        number,
+                        title,
+                    } => {
+                        let _ = store.upsert_pr(&url, &repo_slug, number, title);
+                    }
+                    StoreWriteOp::DeletePr { url } => {
+                        let _ = store.delete_pr(&url);
+                    }
+                    StoreWriteOp::SetPrReview { url, review } => {
+                        let _ = store.set_pr_review(&url, &review);
+                    }
+                    StoreWriteOp::SetFindingStatus {
+                        entry_id,
+                        seq,
+                        url,
+                        finding_id,
+                        status,
+                    } => {
+                        let res = store.set_pr_finding_status(&url, &finding_id, status);
+                        send_msg(
+                            &worker_tx,
+                            &worker_repaint,
+                            GuiMsg::StatusSaved {
+                                entry_id,
                                 seq,
                                 result: res,
                             },
                         );
                     }
                     StoreWriteOp::AppendChat {
-                        repo_dir,
+                        url,
                         finding_id,
                         messages,
                     } => {
-                        let _ = store.append_chat(&repo_dir, &finding_id, &messages);
-                    }
-                    StoreWriteOp::ClearSettled { epoch, repo_dir } => {
-                        let res = store.clear_settled_for(&repo_dir);
-                        send_msg(
-                            &worker_tx,
-                            &worker_repaint,
-                            GuiMsg::SettledCleared { epoch, result: res },
-                        );
+                        let _ = store.append_pr_chat(&url, &finding_id, &messages);
                     }
                 }
             }
         });
 
-        let launcher = LauncherUi {
-            base_ref,
-            ..Default::default()
-        };
+        let mut default_facets = BTreeMap::new();
+        for f in Facet::ALL {
+            default_facets.insert(f, true);
+        }
 
-        let display_repo = initial_repo.clone().unwrap_or_else(|| ".".to_string());
-        let mut state = Self {
-            repo_dir: display_repo.clone(),
-            repo_input: display_repo,
-            verified_repo_dir: None,
-            repo_epoch: 0,
-            repo_loading: false,
-            folder_picker_open: false,
-            post_merge_req_seq: 0,
-            publish_req_seq: 0,
-            status_save_seq: 0,
-            reviews: Vec::new(),
-            active_review_idx: 0,
-            settled_ids: Vec::new(),
-            finding_chats: BTreeMap::new(),
-            runner_catalog: Vec::new(),
+        let state = Self {
+            loading_initial: true,
+            pending_cli_pr: initial_pr_url,
+            next_entry_id: 1,
+            prs: Vec::new(),
+            selected_entry_id: None,
+            pr_url_input: String::new(),
+            pr_url_error: None,
             selected_finding_id: None,
             facet_filter: None,
             runner_filter: None,
             consensus_only: false,
             show_settled: false,
-            launcher,
-            post_merge: PostMergeStateUi::default(),
+            runner_catalog: Vec::new(),
+            default_bar: QualityBar::Standard,
+            default_facets,
+            default_runners: BTreeMap::new(),
+            launch_dialog: None,
             publish_dialog: None,
-            chat_input: String::new(),
-            chat_runner_id: "claude".to_string(),
-            chat_sending: false,
-            review_running: false,
+            publish_req_seq: 0,
+            status_save_seq: 0,
+            active_review: None,
+            review_run_seq: 0,
             progress_completed: 0,
             progress_total: 0,
             progress_label: String::new(),
-            status_message: "Loading repository context...".to_string(),
+            chat_input: String::new(),
+            chat_runner_id: "claude".to_string(),
+            active_chat: None,
+            chat_req_seq: 0,
+            status_message: "Loading PR list and runner catalog...".to_string(),
+            tx: tx.clone(),
+            rx,
+            store_tx: Some(store_tx),
+            rt: rt.clone(),
+            repaint_cb: repaint_cb.clone(),
+        };
+
+        rt.spawn_blocking(move || {
+            let catalog = discover_runner_catalog(&[]);
+            let mut warning = None;
+            let prs = match GuiPrStore::open_default() {
+                Ok(store) => match store.load() {
+                    Ok(st) => st.prs,
+                    Err(err) => {
+                        warning = Some(format!(
+                            "could not load saved PR list ({})",
+                            redact_secrets(&err)
+                        ));
+                        Vec::new()
+                    }
+                },
+                Err(err) => {
+                    warning = Some(format!(
+                        "PR state store unavailable ({})",
+                        redact_secrets(&err)
+                    ));
+                    Vec::new()
+                }
+            };
+            send_msg(
+                &tx,
+                &repaint_cb,
+                GuiMsg::InitialLoaded {
+                    prs,
+                    catalog,
+                    warning,
+                },
+            );
+        });
+
+        state
+    }
+
+    #[cfg(test)]
+    pub fn new_detached(rt: tokio::runtime::Handle) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (store_tx, _store_rx) = mpsc::unbounded_channel();
+        let mut default_facets = BTreeMap::new();
+        for f in Facet::ALL {
+            default_facets.insert(f, true);
+        }
+        Self {
+            loading_initial: false,
+            pending_cli_pr: None,
+            next_entry_id: 1,
+            prs: Vec::new(),
+            selected_entry_id: None,
+            pr_url_input: String::new(),
+            pr_url_error: None,
+            selected_finding_id: None,
+            facet_filter: None,
+            runner_filter: None,
+            consensus_only: false,
+            show_settled: false,
+            runner_catalog: Vec::new(),
+            default_bar: QualityBar::Standard,
+            default_facets,
+            default_runners: BTreeMap::new(),
+            launch_dialog: None,
+            publish_dialog: None,
+            publish_req_seq: 0,
+            status_save_seq: 0,
+            active_review: None,
+            review_run_seq: 0,
+            progress_completed: 0,
+            progress_total: 0,
+            progress_label: String::new(),
+            chat_input: String::new(),
+            chat_runner_id: "claude".to_string(),
+            active_chat: None,
+            chat_req_seq: 0,
+            status_message: String::new(),
             tx,
             rx,
             store_tx: Some(store_tx),
             rt,
-            repaint_cb,
-        };
-        state.trigger_repo_load(initial_repo);
-        state
+            repaint_cb: None,
+        }
     }
 
-    /// Close the persistence worker channel so pending writes flush and the blocking worker exits
-    /// immediately before Tokio shuts down.
+    /// Close the persistence channel so queued writes flush and the blocking worker exits cleanly
+    /// before Tokio shuts down.
     pub fn shutdown_store(&mut self) {
         self.store_tx.take();
         self.repaint_cb = None;
@@ -367,57 +388,46 @@ impl GuiState {
         }
     }
 
-    #[cfg(test)]
-    pub fn new_detached(repo_dir: String, rt: tokio::runtime::Handle) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let (store_tx, _store_rx) = mpsc::unbounded_channel();
-        Self {
-            repo_dir: repo_dir.clone(),
-            repo_input: repo_dir,
-            verified_repo_dir: None,
-            repo_epoch: 0,
-            repo_loading: false,
-            folder_picker_open: false,
-            post_merge_req_seq: 0,
-            publish_req_seq: 0,
-            status_save_seq: 0,
-            reviews: Vec::new(),
-            active_review_idx: 0,
-            settled_ids: Vec::new(),
-            finding_chats: BTreeMap::new(),
-            runner_catalog: Vec::new(),
-            selected_finding_id: None,
-            facet_filter: None,
-            runner_filter: None,
-            consensus_only: false,
-            show_settled: false,
-            launcher: LauncherUi::default(),
-            post_merge: PostMergeStateUi::default(),
-            publish_dialog: None,
-            chat_input: String::new(),
-            chat_runner_id: "claude".to_string(),
-            chat_sending: false,
-            review_running: false,
-            progress_completed: 0,
-            progress_total: 0,
-            progress_label: String::new(),
-            status_message: String::new(),
-            tx,
-            rx,
-            store_tx: Some(store_tx),
-            rt,
-            repaint_cb: None,
-        }
+    fn alloc_entry_id(&mut self) -> u64 {
+        let id = self.next_entry_id;
+        self.next_entry_id = self.next_entry_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn review_running(&self) -> bool {
+        self.active_review.is_some()
+    }
+
+    pub fn is_reviewing_entry(&self, entry_id: u64) -> bool {
+        self.active_review.is_some_and(|(eid, _)| eid == entry_id)
+    }
+
+    pub fn chat_sending(&self) -> bool {
+        self.active_chat.is_some()
+    }
+
+    pub fn selected_pr(&self) -> Option<&PrItem> {
+        let id = self.selected_entry_id?;
+        self.prs.iter().find(|p| p.entry_id == id)
     }
 
     pub fn active_review(&self) -> Option<&ReviewResult> {
-        self.reviews.get(self.active_review_idx)
+        self.selected_pr().and_then(|p| p.review.as_ref())
     }
 
-    pub fn active_review_repo_dir(&self) -> String {
-        self.active_review()
-            .map(|r| r.target.repo_dir.clone())
-            .unwrap_or_else(|| self.repo_dir.clone())
+    pub fn select_pr(&mut self, entry_id: u64) {
+        if self.selected_entry_id == Some(entry_id) {
+            return;
+        }
+        if !self.prs.iter().any(|p| p.entry_id == entry_id) {
+            return;
+        }
+        self.selected_entry_id = Some(entry_id);
+        self.facet_filter = None;
+        self.runner_filter = None;
+        self.consensus_only = false;
+        self.chat_input.clear();
+        self.sync_selection();
     }
 
     pub fn visible_findings(&self) -> Vec<&Finding> {
@@ -454,159 +464,245 @@ impl GuiState {
     }
 
     pub fn chat_for_finding(&self, finding_id: &str) -> &[ChatMessage] {
-        self.finding_chats
-            .get(finding_id)
+        self.selected_pr()
+            .and_then(|p| p.finding_chats.get(finding_id))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
 
-    /// Await a native folder picker future constructed on the UI thread (with `.set_parent`),
-    /// guarding against duplicate dialogs and stale repository switches.
-    pub fn spawn_folder_picker_fut<F>(&mut self, fut: F)
-    where
-        F: Future<Output = Option<rfd::FileHandle>> + Send + 'static,
-    {
-        if self.folder_picker_open {
-            return;
+    /// Add a GitHub PR URL to Column 1, select it, persist it, and fetch its PR title in the background.
+    pub fn add_pr_url(&mut self, raw_url: &str) -> bool {
+        if self.loading_initial {
+            self.pr_url_error = Some("Still loading saved PR list...".to_string());
+            return false;
         }
-        self.folder_picker_open = true;
-        let epoch = self.repo_epoch;
-        let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.rt.spawn(async move {
-            let path = fut
-                .await
-                .map(|handle| handle.path().to_string_lossy().into_owned());
-            send_msg(&tx, &repaint, GuiMsg::FolderPicked { epoch, path });
-        });
-    }
-
-    pub fn trigger_repo_load(&mut self, target_repo: Option<String>) {
-        self.repo_epoch = self.repo_epoch.wrapping_add(1);
-        let epoch = self.repo_epoch;
-        self.repo_loading = true;
-        self.review_running = false;
-        self.chat_sending = false;
-        self.publish_dialog = None;
-        self.launcher.allow_custom_runners = false;
-        self.launcher.error = None;
-        self.post_merge_req_seq = self.post_merge_req_seq.wrapping_add(1);
-        self.post_merge.active_req_id = self.post_merge_req_seq;
-        self.post_merge.loading = false;
-        self.progress_completed = 0;
-        self.progress_total = 0;
-        self.progress_label.clear();
-        self.status_message = match &target_repo {
-            Some(p) => format!("Loading repository '{p}'..."),
-            None => "Loading last repository...".to_string(),
-        };
-        let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.rt.spawn(async move {
-            match load_repo_bundle(epoch, target_repo).await {
-                Ok(msg) => send_msg(&tx, &repaint, msg),
-                Err(err) => send_msg(
-                    &tx,
-                    &repaint,
-                    GuiMsg::RepoLoadError {
-                        epoch,
-                        error: redact_secrets(&err),
-                    },
-                ),
+        let (canonical_url, repo_slug, number) = match parse_pr_url(raw_url) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let msg = redact_secrets(&err);
+                self.pr_url_error = Some(msg.clone());
+                self.status_message = msg;
+                return false;
             }
+        };
+
+        self.pr_url_error = None;
+        self.pr_url_input.clear();
+
+        if let Some(pos) = self
+            .prs
+            .iter()
+            .position(|p| p.url.eq_ignore_ascii_case(&canonical_url))
+        {
+            let existing_id = self.prs[pos].entry_id;
+            let existing_title = self.prs[pos].title.clone();
+            if pos > 0 {
+                let item = self.prs.remove(pos);
+                self.prs.insert(0, item);
+            }
+            self.send_store(StoreWriteOp::UpsertPr {
+                url: canonical_url.clone(),
+                repo_slug,
+                number,
+                title: existing_title,
+            });
+            self.select_pr(existing_id);
+            self.status_message = format!("Selected existing PR {canonical_url}.");
+            return true;
+        }
+
+        let entry_id = self.alloc_entry_id();
+        self.prs.insert(
+            0,
+            PrItem {
+                entry_id,
+                url: canonical_url.clone(),
+                repo_slug: repo_slug.clone(),
+                number,
+                title: None,
+                loading_title: true,
+                review: None,
+                finding_chats: BTreeMap::new(),
+            },
+        );
+        self.prs.truncate(MAX_GUI_PRS);
+        self.send_store(StoreWriteOp::UpsertPr {
+            url: canonical_url.clone(),
+            repo_slug: repo_slug.clone(),
+            number,
+            title: None,
+        });
+        self.select_pr(entry_id);
+        self.status_message = format!("Added {repo_slug} #{number}. Fetching title...");
+
+        let tx = self.tx.clone();
+        let repaint = self.repaint_cb.clone();
+        let url_bg = canonical_url;
+        self.rt.spawn(async move {
+            let res = fetch_pr_metadata_by_url(&url_bg, 30)
+                .await
+                .map(|m| m.title)
+                .map_err(|e| redact_secrets(&e));
+            send_msg(
+                &tx,
+                &repaint,
+                GuiMsg::TitleLoaded {
+                    entry_id,
+                    result: res,
+                },
+            );
+        });
+
+        true
+    }
+
+    /// Delete a PR from Column 1, wiping its review and chat turns from memory and `gui-prs.json`.
+    pub fn delete_pr(&mut self, entry_id: u64) {
+        let Some(pos) = self.prs.iter().position(|p| p.entry_id == entry_id) else {
+            return;
+        };
+        let removed = self.prs.remove(pos);
+        self.send_store(StoreWriteOp::DeletePr {
+            url: removed.url.clone(),
+        });
+
+        if self
+            .launch_dialog
+            .as_ref()
+            .is_some_and(|d| d.entry_id == entry_id)
+        {
+            self.launch_dialog = None;
+        }
+        if self
+            .publish_dialog
+            .as_ref()
+            .is_some_and(|d| d.entry_id == entry_id)
+        {
+            self.publish_dialog = None;
+        }
+        if self.active_review.is_some_and(|(eid, _)| eid == entry_id) {
+            self.active_review = None;
+            self.progress_completed = 0;
+            self.progress_total = 0;
+            self.progress_label.clear();
+        }
+        if self.active_chat.is_some_and(|(eid, _)| eid == entry_id) {
+            self.active_chat = None;
+        }
+
+        if self.selected_entry_id == Some(entry_id) {
+            let next_id = self
+                .prs
+                .get(pos)
+                .or_else(|| self.prs.last())
+                .map(|p| p.entry_id);
+            self.selected_entry_id = next_id;
+            self.facet_filter = None;
+            self.runner_filter = None;
+            self.consensus_only = false;
+            self.chat_input.clear();
+            self.sync_selection();
+        }
+        self.status_message = format!("Deleted {}.", removed.display_slug());
+    }
+
+    /// Open the lightweight launch dialog pre-targeted at the chosen PR in Column 1.
+    pub fn open_launch_dialog(&mut self, entry_id: u64) {
+        if self.loading_initial || self.review_running() {
+            return;
+        }
+        let Some(pr) = self.prs.iter().find(|p| p.entry_id == entry_id).cloned() else {
+            return;
+        };
+        self.select_pr(entry_id);
+        self.launch_dialog = Some(LaunchDialog {
+            entry_id: pr.entry_id,
+            pr_url: pr.url.clone(),
+            pr_label: pr.display_slug(),
+            pr_title: pr.title,
+            bar: self.default_bar,
+            enabled_facets: self.default_facets.clone(),
+            selected_runners: self.default_runners.clone(),
+            extra_hint: String::new(),
+            error: None,
         });
     }
 
-    pub fn trigger_review(&mut self) {
-        self.launcher.error = None;
-        if self.repo_loading {
-            let msg = "Wait for repository load to finish before launching a review.".to_string();
-            self.launcher.error = Some(msg.clone());
-            self.status_message = msg;
+    /// Validate and launch the parallel review from the open launch dialog.
+    pub fn confirm_launch_review(&mut self) {
+        if self.loading_initial || self.review_running() {
             return;
         }
-        if self.review_running {
-            let msg = "A review is already running.".to_string();
-            self.launcher.error = Some(msg.clone());
-            self.status_message = msg;
+        let Some(dlg) = self.launch_dialog.as_mut() else {
             return;
-        }
+        };
+        dlg.error = None;
+
         let facets: Vec<Facet> = Facet::ALL
             .into_iter()
-            .filter(|f| *self.launcher.enabled_facets.get(f).unwrap_or(&true))
+            .filter(|f| *dlg.enabled_facets.get(f).unwrap_or(&true))
             .collect();
         if facets.is_empty() {
-            let msg = "Select at least one review facet.".to_string();
-            self.launcher.error = Some(msg.clone());
-            self.status_message = msg;
+            dlg.error = Some("Select at least one specialist facet.".to_string());
             return;
         }
 
-        let runners: Vec<String> = self
-            .launcher
+        let runners: Vec<String> = dlg
             .selected_runners
             .iter()
             .filter_map(|(id, &checked)| checked.then_some(id.clone()))
             .collect();
-
-        let mut route_overrides: BTreeMap<Facet, Vec<String>> = BTreeMap::new();
-        for (&facet, raw) in &self.launcher.facet_route_inputs {
-            if !*self.launcher.enabled_facets.get(&facet).unwrap_or(&true) {
-                continue;
-            }
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let spec = format!("{}={trimmed}", facet.as_str());
-            match parse_route_override(&spec) {
-                Ok((f, rs)) => route_overrides.entry(f).or_default().extend(rs),
-                Err(err) => {
-                    let msg =
-                        redact_secrets(&format!("Invalid route for '{}': {err}", facet.as_str()));
-                    self.launcher.error = Some(msg.clone());
-                    self.status_message = msg;
-                    return;
-                }
-            }
+        if runners.is_empty() {
+            dlg.error = Some("Select at least one runner.".to_string());
+            return;
         }
 
-        let extra_hints = if self.launcher.extra_hint.trim().is_empty() {
+        let entry_id = dlg.entry_id;
+        let pr_url = dlg.pr_url.clone();
+        let pr_label = dlg.pr_label.clone();
+        let bar = dlg.bar;
+        let extra_hints = if dlg.extra_hint.trim().is_empty() {
             Vec::new()
         } else {
-            vec![self.launcher.extra_hint.trim().to_string()]
+            vec![dlg.extra_hint.trim().to_string()]
         };
 
+        // Remember runner/facet/bar choices for the next one-shot review in this session
+        self.default_bar = bar;
+        self.default_facets = dlg.enabled_facets.clone();
+        self.default_runners = dlg.selected_runners.clone();
+        self.launch_dialog = None;
+
+        if !self.prs.iter().any(|p| p.entry_id == entry_id) {
+            return;
+        }
+
+        self.review_run_seq = self.review_run_seq.wrapping_add(1);
+        let run_id = self.review_run_seq;
+        self.active_review = Some((entry_id, run_id));
+        self.progress_completed = 0;
+        self.progress_total = 0;
+        self.progress_label = format!("Fetching diff for {pr_label}...");
+        self.status_message = format!("Reviewing {pr_label}...");
+
         let req = ReviewRequest {
-            repo_dir: self.repo_dir.clone(),
-            base_ref: if self.launcher.base_ref.trim().is_empty() {
-                "main".to_string()
-            } else {
-                self.launcher.base_ref.trim().to_string()
-            },
-            pr_ref: Some(self.launcher.pr_ref.trim().to_string()).filter(|s| !s.is_empty()),
-            committed_only: self.launcher.committed_only,
+            repo_dir: String::new(),
+            base_ref: "main".to_string(),
+            pr_ref: Some(pr_url),
+            committed_only: true,
             facets: Some(facets),
             runners,
-            route_overrides,
+            route_overrides: BTreeMap::new(),
             extra_hints,
-            bar: Some(self.launcher.bar),
-            settled_ids: self.settled_ids.clone(),
-            allow_custom_runners: self.launcher.allow_custom_runners,
+            bar: Some(bar),
+            settled_ids: Vec::new(),
+            allow_custom_runners: false,
             diff_budget_bytes: DEFAULT_DIFF_BUDGET_BYTES,
             context_budget_bytes: DEFAULT_CONTEXT_BUDGET_BYTES,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
         };
 
-        self.launcher.open = false;
-        self.review_running = true;
-        self.progress_completed = 0;
-        self.progress_total = 0;
-        self.progress_label = "Loading diff...".to_string();
-        self.status_message = "Starting parallel review...".to_string();
-
-        let epoch = self.repo_epoch;
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
         self.rt.spawn(async move {
@@ -618,7 +714,11 @@ impl GuiState {
                     send_msg(
                         &fwd_tx,
                         &fwd_repaint,
-                        GuiMsg::ReviewProgress { epoch, event },
+                        GuiMsg::ReviewProgress {
+                            entry_id,
+                            run_id,
+                            event,
+                        },
                     );
                 }
             });
@@ -628,7 +728,8 @@ impl GuiState {
                 &tx,
                 &repaint,
                 GuiMsg::ReviewDone {
-                    epoch,
+                    entry_id,
+                    run_id,
                     result: res.map_err(|e| redact_secrets(&e)),
                 },
             );
@@ -636,85 +737,50 @@ impl GuiState {
     }
 
     pub fn set_finding_status(&mut self, finding_id: &str, status: FindingStatus) {
-        if self.repo_loading {
+        if self.loading_initial {
             return;
         }
-        let Some((review_id, origin_repo)) = self
-            .active_review()
-            .map(|r| (r.id.clone(), r.target.repo_dir.clone()))
-        else {
+        let Some(entry_id) = self.selected_entry_id else {
             return;
         };
-        if let Some(rev) = self.reviews.get_mut(self.active_review_idx) {
-            if let Some(f) = rev.findings.iter_mut().find(|f| f.id == finding_id) {
-                f.status = status;
-            }
-        }
+        let Some(pr) = self.prs.iter_mut().find(|p| p.entry_id == entry_id) else {
+            return;
+        };
+        let Some(rev) = pr.review.as_mut() else {
+            return;
+        };
+        let Some(finding) = rev.findings.iter_mut().find(|f| f.id == finding_id) else {
+            return;
+        };
+        finding.status = status;
+        let pr_url = pr.url.clone();
+
         self.status_save_seq = self.status_save_seq.wrapping_add(1);
         let seq = self.status_save_seq;
         self.sync_selection();
         self.status_message = format!("Marked '{finding_id}' as {}.", status.as_str());
         self.send_store(StoreWriteOp::SetFindingStatus {
-            epoch: self.repo_epoch,
+            entry_id,
             seq,
-            repo_dir: origin_repo,
-            review_id,
+            url: pr_url,
             finding_id: finding_id.to_string(),
             status,
         });
     }
 
-    pub fn clear_settled_for_repo(&mut self) {
-        if self.repo_loading {
-            return;
-        }
-        self.send_store(StoreWriteOp::ClearSettled {
-            epoch: self.repo_epoch,
-            repo_dir: self.repo_dir.clone(),
-        });
-    }
-
-    pub fn trigger_open_in_editor(&mut self, rel_path: String, line: Option<usize>) {
-        if self.repo_loading {
-            return;
-        }
-        let repo_dir = self.active_review_repo_dir();
-        let epoch = self.repo_epoch;
-        let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.status_message = format!("Opening {rel_path} in $EDITOR...");
-        self.rt.spawn_blocking(move || {
-            let msg = match resolve_editor_plan(Path::new(&repo_dir), &rel_path, line, None) {
-                Ok(plan) => match launch_editor_detached(&plan) {
-                    Ok(()) => format!("Opened {rel_path} in {}.", plan.program),
-                    Err(err) => format!("Editor error: {}", redact_secrets(&err)),
-                },
-                Err(err) => format!("Editor error: {}", redact_secrets(&err)),
-            };
-            send_msg(
-                &tx,
-                &repaint,
-                GuiMsg::EditorDone {
-                    epoch,
-                    message: msg,
-                },
-            );
-        });
-    }
-
     pub fn open_publish_dialog(&mut self, finding: &Finding) {
-        if self.repo_loading {
+        if self.loading_initial {
             return;
         }
-        let repo_dir = self.active_review_repo_dir();
-        let pr_ref = self
-            .active_review()
-            .and_then(|r| r.target.pr_number.map(|n| n.to_string()))
-            .unwrap_or_default();
+        let Some(pr) = self.selected_pr() else {
+            return;
+        };
+        let entry_id = pr.entry_id;
+        let pr_ref = pr.url.clone();
         self.publish_req_seq = self.publish_req_seq.wrapping_add(1);
         self.publish_dialog = Some(PublishDialog {
+            entry_id,
             req_id: self.publish_req_seq,
-            repo_dir,
             pr_ref,
             body: format_pr_comment(finding),
             confirmed: false,
@@ -724,7 +790,7 @@ impl GuiState {
     }
 
     pub fn confirm_and_publish(&mut self) {
-        if self.repo_loading {
+        if self.loading_initial {
             return;
         }
         let Some(dlg) = self.publish_dialog.as_mut() else {
@@ -735,28 +801,27 @@ impl GuiState {
         }
         let pr_ref = dlg.pr_ref.trim().to_string();
         if pr_ref.is_empty() {
-            let msg = "Enter a PR number or GitHub PR URL first.".to_string();
+            let msg = "Enter a GitHub PR URL first.".to_string();
             dlg.error = Some(msg.clone());
             self.status_message = msg;
             return;
         }
         dlg.error = None;
         dlg.publishing = true;
+        let entry_id = dlg.entry_id;
         let req_id = dlg.req_id;
-        let repo_dir = dlg.repo_dir.clone();
         let body = dlg.body.clone();
-        let epoch = self.repo_epoch;
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
-        self.status_message = format!("Publishing confirmed comment to PR {pr_ref}...");
+        self.status_message = format!("Publishing confirmed comment to {pr_ref}...");
 
         self.rt.spawn(async move {
-            let res = publish_pr_comment(Path::new(&repo_dir), &pr_ref, &body, true, 60).await;
+            let res = publish_pr_comment(Path::new(""), &pr_ref, &body, true, 60).await;
             send_msg(
                 &tx,
                 &repaint,
                 GuiMsg::PublishDone {
-                    epoch,
+                    entry_id,
                     req_id,
                     result: res.map_err(|e| redact_secrets(&e)),
                 },
@@ -765,27 +830,36 @@ impl GuiState {
     }
 
     pub fn trigger_chat_send(&mut self, finding_id: String) {
-        if self.repo_loading || self.chat_sending {
+        if self.loading_initial || self.chat_sending() {
             return;
         }
         let question = self.chat_input.trim().to_string();
         if question.is_empty() {
             return;
         }
-        let Some(review) = self.active_review().cloned() else {
+        let Some(entry_id) = self.selected_entry_id else {
             return;
         };
-        self.chat_input.clear();
-        self.chat_sending = true;
+        let Some(pr) = self.prs.iter_mut().find(|p| p.entry_id == entry_id) else {
+            return;
+        };
+        let Some(review) = pr.review.clone() else {
+            return;
+        };
 
-        let origin_repo = review.target.repo_dir.clone();
+        self.chat_input.clear();
+        self.chat_req_seq = self.chat_req_seq.wrapping_add(1);
+        let chat_id = self.chat_req_seq;
+        self.active_chat = Some((entry_id, chat_id));
+
+        let pr_url = pr.url.clone();
         let runner_id = self.chat_runner_id.clone();
         let user_msg = ChatMessage {
             role: ChatRole::User,
             content: question.clone(),
             runner_id: None,
         };
-        let history = self.finding_chats.entry(finding_id.clone()).or_default();
+        let history = pr.finding_chats.entry(finding_id.clone()).or_default();
         let prior_history = history.clone();
         history.push(user_msg.clone());
         if history.len() > MAX_IN_MEMORY_CHAT_TURNS {
@@ -794,13 +868,12 @@ impl GuiState {
         }
 
         self.send_store(StoreWriteOp::AppendChat {
-            repo_dir: origin_repo.clone(),
+            url: pr_url,
             finding_id: finding_id.clone(),
             messages: vec![user_msg],
         });
 
         self.status_message = format!("Asking {runner_id}...");
-        let epoch = self.repo_epoch;
         let tx = self.tx.clone();
         let repaint = self.repaint_cb.clone();
         self.rt.spawn(async move {
@@ -818,40 +891,9 @@ impl GuiState {
                 &tx,
                 &repaint,
                 GuiMsg::ChatDone {
-                    epoch,
-                    origin_repo,
+                    entry_id,
+                    chat_id,
                     finding_id,
-                    result: res.map_err(|e| redact_secrets(&e)),
-                },
-            );
-        });
-    }
-
-    pub fn trigger_post_merge_check(&mut self) {
-        if self.repo_loading || self.post_merge.loading {
-            return;
-        }
-        let target = self.post_merge.target_input.trim().to_string();
-        if target.is_empty() {
-            return;
-        }
-        self.post_merge_req_seq = self.post_merge_req_seq.wrapping_add(1);
-        let req_id = self.post_merge_req_seq;
-        self.post_merge.loading = true;
-        self.post_merge.active_req_id = req_id;
-        self.post_merge.error = None;
-        let repo = self.repo_dir.clone();
-        let epoch = self.repo_epoch;
-        let tx = self.tx.clone();
-        let repaint = self.repaint_cb.clone();
-        self.rt.spawn(async move {
-            let res = check_post_merge(Path::new(&repo), &target, 60).await;
-            send_msg(
-                &tx,
-                &repaint,
-                GuiMsg::PostMergeDone {
-                    epoch,
-                    req_id,
                     result: res.map_err(|e| redact_secrets(&e)),
                 },
             );
@@ -861,77 +903,24 @@ impl GuiState {
     pub fn drain_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                GuiMsg::FolderPicked { epoch, path } => {
-                    self.folder_picker_open = false;
-                    if epoch != self.repo_epoch {
-                        continue;
-                    }
-                    if let Some(path) = path {
-                        self.repo_input = path.clone();
-                        self.trigger_repo_load(Some(path));
-                    }
-                }
-                GuiMsg::RepoLoaded {
-                    epoch,
-                    repo_dir,
-                    reviews,
-                    settled_ids,
-                    finding_chats,
+                GuiMsg::InitialLoaded {
+                    prs,
                     catalog,
-                    default_bar,
-                    default_facets,
-                    default_routes,
-                    standing_hints,
                     warning,
                 } => {
-                    if epoch != self.repo_epoch {
-                        continue;
-                    }
-                    self.repo_loading = false;
-                    self.repo_dir = repo_dir.clone();
-                    self.repo_input = repo_dir.clone();
-                    self.verified_repo_dir = Some(PathBuf::from(&repo_dir));
-                    self.send_store(StoreWriteOp::SetLastRepo(repo_dir));
-                    self.reviews = reviews;
-                    self.reviews.truncate(MAX_IN_MEMORY_REVIEWS);
-                    self.active_review_idx = 0;
-                    self.settled_ids = settled_ids;
-                    self.finding_chats = finding_chats;
+                    self.loading_initial = false;
                     self.runner_catalog = catalog;
-                    self.facet_filter = None;
-                    self.runner_filter = None;
-                    self.consensus_only = false;
-                    self.publish_dialog = None;
-                    self.chat_input.clear();
-                    self.post_merge.target_input = "HEAD".to_string();
-                    self.post_merge.result = None;
-                    self.post_merge.error = None;
-                    self.post_merge.loading = false;
-
-                    // Configure launcher defaults from `.pruenzli.yml` + detected runners
-                    self.launcher.bar = default_bar;
-                    self.launcher.standing_hints = standing_hints;
-                    self.launcher.allow_custom_runners = false;
-                    self.launcher.error = None;
-                    for f in Facet::ALL {
-                        self.launcher
-                            .enabled_facets
-                            .insert(f, default_facets.contains(&f));
-                        self.launcher
-                            .facet_route_inputs
-                            .insert(f, default_routes.get(&f).cloned().unwrap_or_default());
-                    }
-                    self.launcher.selected_runners.clear();
+                    self.default_runners.clear();
                     let mut picked_one = false;
                     for entry in &self.runner_catalog {
-                        let auto_select =
-                            !picked_one && entry.configured && entry.kind != RunnerKind::CustomCli;
+                        if entry.kind == RunnerKind::CustomCli {
+                            continue;
+                        }
+                        let auto_select = !picked_one && entry.configured;
                         if auto_select {
                             picked_one = true;
                         }
-                        self.launcher
-                            .selected_runners
-                            .insert(entry.id.clone(), auto_select);
+                        self.default_runners.insert(entry.id.clone(), auto_select);
                     }
                     self.chat_runner_id = self
                         .runner_catalog
@@ -940,35 +929,81 @@ impl GuiState {
                         .map(|r| r.id.clone())
                         .unwrap_or_else(|| "claude".to_string());
 
+                    self.prs.clear();
+                    for saved in prs.into_iter().take(MAX_GUI_PRS) {
+                        let entry_id = self.alloc_entry_id();
+                        self.prs.push(PrItem {
+                            entry_id,
+                            url: saved.url,
+                            repo_slug: saved.repo_slug,
+                            number: saved.number,
+                            title: saved.title,
+                            loading_title: false,
+                            review: saved.review,
+                            finding_chats: saved.finding_chats,
+                        });
+                    }
+                    self.selected_entry_id = self.prs.first().map(|p| p.entry_id);
                     self.sync_selection();
-                    self.status_message = match warning {
-                        Some(w) => format!(
-                            "Loaded '{}' ({} review(s), {} settled ID(s)) — warning: {w}",
-                            self.repo_dir,
-                            self.reviews.len(),
-                            self.settled_ids.len()
-                        ),
-                        None => format!(
-                            "Loaded '{}' ({} review(s), {} settled ID(s)).",
-                            self.repo_dir,
-                            self.reviews.len(),
-                            self.settled_ids.len()
-                        ),
-                    };
-                }
-                GuiMsg::RepoLoadError { epoch, error } => {
-                    if epoch == self.repo_epoch {
-                        self.repo_loading = false;
-                        self.status_message = format!("Repo error: {error}");
+
+                    if let Some(cli_pr) = self.pending_cli_pr.take() {
+                        self.add_pr_url(&cli_pr);
+                    } else {
+                        self.status_message = match warning {
+                            Some(w) => format!("Loaded {} PR(s) — warning: {w}", self.prs.len()),
+                            None if self.prs.is_empty() => {
+                                "Paste a GitHub PR URL in the left column to start a review."
+                                    .to_string()
+                            }
+                            None => format!("Loaded {} PR(s).", self.prs.len()),
+                        };
                     }
                 }
-                GuiMsg::ReviewProgress { epoch, event } => {
-                    if epoch != self.repo_epoch {
+                GuiMsg::TitleLoaded { entry_id, result } => {
+                    let Some(pr) = self.prs.iter_mut().find(|p| p.entry_id == entry_id) else {
+                        continue;
+                    };
+                    pr.loading_title = false;
+                    let display_slug = pr.display_slug();
+                    match result {
+                        Ok(title) => {
+                            let clean = title.trim().to_string();
+                            if !clean.is_empty() {
+                                pr.title = Some(clean.clone());
+                                let url = pr.url.clone();
+                                let slug = pr.repo_slug.clone();
+                                let number = pr.number;
+                                if let Some(dlg) = self.launch_dialog.as_mut() {
+                                    if dlg.entry_id == entry_id {
+                                        dlg.pr_title = Some(clean.clone());
+                                    }
+                                }
+                                self.send_store(StoreWriteOp::UpsertPr {
+                                    url,
+                                    repo_slug: slug,
+                                    number,
+                                    title: Some(clean),
+                                });
+                            }
+                            self.status_message = format!("Ready to review {display_slug}.");
+                        }
+                        Err(err) => {
+                            self.status_message =
+                                format!("Could not load title for {display_slug}: {err}");
+                        }
+                    }
+                }
+                GuiMsg::ReviewProgress {
+                    entry_id,
+                    run_id,
+                    event,
+                } => {
+                    if self.active_review != Some((entry_id, run_id)) {
                         continue;
                     }
                     match event {
                         ProgressEvent::LoadingDiff => {
-                            self.progress_label = "Loading diff...".to_string();
+                            self.progress_label = "Fetching PR diff...".to_string();
                         }
                         ProgressEvent::PlanReady {
                             total_slots,
@@ -1006,74 +1041,98 @@ impl GuiState {
                         }
                     }
                 }
-                GuiMsg::ReviewDone { epoch, result } => match result {
-                    Ok(review) => {
-                        self.send_store(StoreWriteOp::RecordReview(Box::new(review.clone())));
-                        if epoch != self.repo_epoch {
-                            continue;
-                        }
-                        self.review_running = false;
-                        self.progress_label.clear();
-                        let count = review.findings.len();
-                        let verdict = review.verdict.kind.as_str().to_uppercase();
-                        self.reviews.retain(|r| r.id != review.id);
-                        self.reviews.insert(0, review);
-                        self.reviews.truncate(MAX_IN_MEMORY_REVIEWS);
-                        self.active_review_idx = 0;
-                        self.sync_selection();
-                        self.status_message =
-                            format!("Review finished: {verdict} ({count} finding(s)).");
+                GuiMsg::ReviewDone {
+                    entry_id,
+                    run_id,
+                    result,
+                } => {
+                    if self.active_review != Some((entry_id, run_id)) {
+                        continue;
                     }
-                    Err(err) => {
-                        if epoch != self.repo_epoch {
-                            continue;
+                    self.active_review = None;
+                    self.progress_label.clear();
+
+                    let Some(pr) = self.prs.iter_mut().find(|p| p.entry_id == entry_id) else {
+                        continue;
+                    };
+                    match result {
+                        Ok(review) => {
+                            if let Some(title) = &review.target.pr_title {
+                                let trimmed = title.trim();
+                                if !trimmed.is_empty() {
+                                    pr.title = Some(trimmed.to_string());
+                                }
+                            }
+                            let live_ids: std::collections::BTreeSet<&str> =
+                                review.findings.iter().map(|f| f.id.as_str()).collect();
+                            pr.finding_chats
+                                .retain(|fid, _| live_ids.contains(fid.as_str()));
+                            let count = review.findings.len();
+                            let verdict = review.verdict.kind.as_str().to_uppercase();
+                            let pr_url = pr.url.clone();
+                            let slug = pr.display_slug();
+                            pr.review = Some(review.clone());
+                            self.send_store(StoreWriteOp::SetPrReview {
+                                url: pr_url,
+                                review: Box::new(review),
+                            });
+                            if self.selected_entry_id == Some(entry_id) {
+                                self.runner_filter = None;
+                                self.sync_selection();
+                            }
+                            self.status_message =
+                                format!("{slug} finished: {verdict} ({count} finding(s)).");
                         }
-                        self.review_running = false;
-                        self.progress_label.clear();
-                        self.status_message = format!("Review failed: {err}");
+                        Err(err) => {
+                            self.status_message =
+                                format!("Review failed for {}: {err}", pr.display_slug());
+                        }
                     }
-                },
+                }
                 GuiMsg::ChatDone {
-                    epoch,
-                    origin_repo,
+                    entry_id,
+                    chat_id,
                     finding_id,
                     result,
-                } => match result {
-                    Ok(msg) => {
-                        self.send_store(StoreWriteOp::AppendChat {
-                            repo_dir: origin_repo,
-                            finding_id: finding_id.clone(),
-                            messages: vec![msg.clone()],
-                        });
-                        if epoch != self.repo_epoch {
-                            continue;
-                        }
-                        self.chat_sending = false;
-                        let turns = self.finding_chats.entry(finding_id).or_default();
-                        turns.push(msg);
-                        if turns.len() > MAX_IN_MEMORY_CHAT_TURNS {
-                            let drop_n = turns.len() - MAX_IN_MEMORY_CHAT_TURNS;
-                            turns.drain(..drop_n);
-                        }
-                        self.status_message = "Chat reply received.".to_string();
+                } => {
+                    if self.active_chat != Some((entry_id, chat_id)) {
+                        continue;
                     }
-                    Err(err) => {
-                        if epoch != self.repo_epoch {
-                            continue;
+                    self.active_chat = None;
+                    let Some(pr) = self.prs.iter_mut().find(|p| p.entry_id == entry_id) else {
+                        continue;
+                    };
+                    match result {
+                        Ok(msg) => {
+                            let pr_url = pr.url.clone();
+                            let turns = pr.finding_chats.entry(finding_id.clone()).or_default();
+                            turns.push(msg.clone());
+                            if turns.len() > MAX_IN_MEMORY_CHAT_TURNS {
+                                let drop_n = turns.len() - MAX_IN_MEMORY_CHAT_TURNS;
+                                turns.drain(..drop_n);
+                            }
+                            self.send_store(StoreWriteOp::AppendChat {
+                                url: pr_url,
+                                finding_id,
+                                messages: vec![msg],
+                            });
+                            self.status_message = "Chat reply received.".to_string();
                         }
-                        self.chat_sending = false;
-                        self.status_message = format!("Chat failed: {err}");
+                        Err(err) => {
+                            self.status_message = format!("Chat failed: {err}");
+                        }
                     }
-                },
+                }
                 GuiMsg::PublishDone {
-                    epoch,
+                    entry_id,
                     req_id,
                     result,
                 } => {
-                    if epoch != self.repo_epoch {
-                        continue;
-                    }
-                    if self.publish_dialog.as_ref().map(|d| d.req_id) != Some(req_id) {
+                    let matches = self
+                        .publish_dialog
+                        .as_ref()
+                        .is_some_and(|d| d.entry_id == entry_id && d.req_id == req_id);
+                    if !matches {
                         continue;
                     }
                     match result {
@@ -1090,67 +1149,26 @@ impl GuiState {
                         }
                     }
                 }
-                GuiMsg::PostMergeDone {
-                    epoch,
-                    req_id,
+                GuiMsg::StatusSaved {
+                    entry_id,
+                    seq,
                     result,
-                } => {
-                    if epoch != self.repo_epoch || self.post_merge.active_req_id != req_id {
-                        continue;
-                    }
-                    self.post_merge.loading = false;
-                    match result {
-                        Ok(status) => {
-                            self.post_merge.error = None;
-                            self.post_merge.result = Some(status);
-                        }
-                        Err(err) => {
-                            self.post_merge.error = Some(err);
-                        }
-                    }
-                }
-                GuiMsg::StatusSaved { epoch, seq, result } => {
-                    if epoch != self.repo_epoch {
-                        continue;
-                    }
-                    match result {
-                        Ok(Some(updated)) => {
-                            if seq == self.status_save_seq {
-                                if let Some(slot) =
-                                    self.reviews.iter_mut().find(|r| r.id == updated.id)
-                                {
-                                    *slot = updated.clone();
+                } => match result {
+                    Ok(Some(updated)) => {
+                        if seq == self.status_save_seq {
+                            if let Some(pr) = self.prs.iter_mut().find(|p| p.entry_id == entry_id) {
+                                pr.review = Some(updated);
+                                if self.selected_entry_id == Some(entry_id) {
+                                    self.sync_selection();
                                 }
-                                self.settled_ids = updated.settled_ids;
-                                self.sync_selection();
                             }
                         }
-                        Ok(None) => {}
-                        Err(err) => {
-                            self.status_message = format!("Save warning: {}", redact_secrets(&err));
-                        }
                     }
-                }
-                GuiMsg::SettledCleared { epoch, result } => {
-                    if epoch != self.repo_epoch {
-                        continue;
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.status_message = format!("Save warning: {}", redact_secrets(&err));
                     }
-                    match result {
-                        Ok(n) => {
-                            self.settled_ids.clear();
-                            self.status_message = format!("Cleared {n} persisted settled ID(s).");
-                        }
-                        Err(err) => {
-                            self.status_message =
-                                format!("Clear settled failed: {}", redact_secrets(&err));
-                        }
-                    }
-                }
-                GuiMsg::EditorDone { epoch, message } => {
-                    if epoch == self.repo_epoch {
-                        self.status_message = message;
-                    }
-                }
+                },
             }
         }
     }
@@ -1165,101 +1183,6 @@ fn send_msg(
     if let Some(cb) = repaint {
         cb();
     }
-}
-
-async fn load_repo_bundle(epoch: u64, requested_repo: Option<String>) -> Result<GuiMsg, String> {
-    let resolved_input = tokio::task::spawn_blocking(move || match requested_repo {
-        Some(p) => p,
-        None => StateStore::open_default()
-            .ok()
-            .and_then(|s| s.load().ok())
-            .and_then(|st| st.last_repo_dir)
-            .filter(|p| Path::new(p).is_dir())
-            .unwrap_or_else(|| ".".to_string()),
-    })
-    .await
-    .map_err(|e| format!("initial repo lookup failed: {e}"))?;
-
-    let dir = tokio::task::spawn_blocking(move || validate_repo_dir(&resolved_input))
-        .await
-        .map_err(|e| format!("repo validation failed: {e}"))??;
-    let mut warnings: Vec<String> = Vec::new();
-    let toplevel = match resolve_git_toplevel(&dir, 15).await {
-        Ok(top) => top,
-        Err(_) => {
-            warnings.push("not a Git worktree (some review/git actions may fail)".to_string());
-            dir
-        }
-    };
-    let key = toplevel.to_string_lossy().into_owned();
-
-    tokio::task::spawn_blocking(move || {
-        let cfg = match load_repo_config(&toplevel) {
-            Ok(c) => c,
-            Err(err) => {
-                warnings.push(format!(".pruenzli.yml ignored ({})", redact_secrets(&err)));
-                Default::default()
-            }
-        };
-        let catalog = discover_runner_catalog(&cfg.custom_runners);
-        let default_routes: BTreeMap<Facet, String> = cfg
-            .facet_routes
-            .iter()
-            .map(|(&f, rs)| (f, rs.join("+")))
-            .collect();
-
-        let (reviews, settled_ids, finding_chats) = match StateStore::open_default() {
-            Ok(store) => match store.load() {
-                Ok(state) => {
-                    if let Some(mem) = state.repos.get(&key) {
-                        (
-                            mem.reviews.clone(),
-                            mem.settled_ids.clone(),
-                            mem.finding_chats.clone(),
-                        )
-                    } else {
-                        (Vec::new(), Vec::new(), BTreeMap::new())
-                    }
-                }
-                Err(err) => {
-                    warnings.push(format!(
-                        "state store load failed ({})",
-                        redact_secrets(&err)
-                    ));
-                    (Vec::new(), Vec::new(), BTreeMap::new())
-                }
-            },
-            Err(err) => {
-                warnings.push(format!(
-                    "state store unavailable ({})",
-                    redact_secrets(&err)
-                ));
-                (Vec::new(), Vec::new(), BTreeMap::new())
-            }
-        };
-
-        let warning = if warnings.is_empty() {
-            None
-        } else {
-            Some(warnings.join("; "))
-        };
-
-        Ok(GuiMsg::RepoLoaded {
-            epoch,
-            repo_dir: key,
-            reviews,
-            settled_ids,
-            finding_chats,
-            catalog,
-            default_bar: cfg.bar,
-            default_facets: cfg.facets,
-            default_routes,
-            standing_hints: cfg.hints,
-            warning,
-        })
-    })
-    .await
-    .map_err(|e| format!("repo loader task failed: {e}"))?
 }
 
 #[cfg(test)]
@@ -1277,18 +1200,18 @@ mod tests {
             .unwrap()
     }
 
-    fn demo_review(repo: &str, id: &str) -> ReviewResult {
+    fn demo_review(pr_url: &str, id: &str) -> ReviewResult {
         ReviewResult {
             id: id.into(),
             created_at_unix: 1,
             target: ReviewTarget {
-                repo_dir: repo.into(),
+                repo_dir: String::new(),
                 base_ref: "main".into(),
                 pr_number: Some(10),
-                pr_url: None,
-                pr_title: None,
+                pr_url: Some(pr_url.into()),
+                pr_title: Some("Demo PR".into()),
                 head_sha: None,
-                committed_only: false,
+                committed_only: true,
             },
             bar: QualityBar::Standard,
             verdict: BarVerdict {
@@ -1333,149 +1256,162 @@ mod tests {
     }
 
     #[test]
-    fn epoch_guard_ignores_stale_review_and_publish_requires_confirm() {
+    fn add_pr_url_validates_deduplicates_case_insensitively_and_promotes() {
         let runtime = rt();
-        let mut st = GuiState::new_detached("/repo-b".into(), runtime.handle().clone());
-        st.repo_epoch = 2;
-        st.reviews.push(demo_review("/repo-b", "rev-b"));
-        st.sync_selection();
+        let mut st = GuiState::new_detached(runtime.handle().clone());
 
+        assert!(!st.add_pr_url("42"));
+        assert!(st.pr_url_error.is_some());
+        assert!(st.prs.is_empty());
+
+        assert!(st.add_pr_url("https://github.com/HerrLapsus/pruenzli/pull/10/files#diff-1"));
+        assert_eq!(st.prs.len(), 1);
+        assert_eq!(
+            st.prs[0].url,
+            "https://github.com/HerrLapsus/pruenzli/pull/10"
+        );
+        let id10 = st.prs[0].entry_id;
+
+        assert!(st.add_pr_url("https://github.com/HerrLapsus/pruenzli/pull/11"));
+        assert_eq!(st.prs.len(), 2);
+        assert_eq!(st.prs[0].number, 11);
+
+        // Re-adding PR #10 with different casing deduplicates and promotes to top
+        assert!(st.add_pr_url("https://github.com/herrlapsus/pruenzli/pull/10"));
+        assert_eq!(st.prs.len(), 2);
+        assert_eq!(st.prs[0].entry_id, id10);
+        assert_eq!(st.selected_entry_id, Some(id10));
+    }
+
+    #[test]
+    fn delete_pr_wipes_state_and_entry_id_blocks_stale_completions_after_readd() {
+        let runtime = rt();
+        let mut st = GuiState::new_detached(runtime.handle().clone());
+        let url = "https://github.com/HerrLapsus/pruenzli/pull/10";
+        assert!(st.add_pr_url(url));
+        let old_id = st.prs[0].entry_id;
+        st.active_review = Some((old_id, 1));
+
+        st.delete_pr(old_id);
+        assert!(st.prs.is_empty());
+        assert!(!st.review_running());
+
+        // Re-add same URL gets a brand-new entry_id
+        assert!(st.add_pr_url(url));
+        let new_id = st.prs[0].entry_id;
+        assert_ne!(old_id, new_id);
+
+        // Stale completion from deleted old_id must be ignored
         let _ = st.tx.send(GuiMsg::ReviewDone {
-            epoch: 1,
-            result: Ok(demo_review("/repo-a", "rev-a")),
+            entry_id: old_id,
+            run_id: 1,
+            result: Ok(demo_review(url, "rev-stale")),
         });
         st.drain_messages();
-        assert_eq!(st.reviews.len(), 1);
-        assert_eq!(st.reviews[0].id, "rev-b");
+        assert!(st.prs[0].review.is_none());
+    }
+
+    #[test]
+    fn launch_dialog_validates_facets_and_runners() {
+        let runtime = rt();
+        let mut st = GuiState::new_detached(runtime.handle().clone());
+        assert!(st.add_pr_url("https://github.com/HerrLapsus/pruenzli/pull/10"));
+        let eid = st.prs[0].entry_id;
+
+        st.open_launch_dialog(eid);
+        assert!(st.launch_dialog.is_some());
+
+        // No runners selected -> validation error inside dialog
+        st.confirm_launch_review();
+        assert!(!st.review_running());
+        assert!(st
+            .launch_dialog
+            .as_ref()
+            .and_then(|d| d.error.as_deref())
+            .is_some_and(|e| e.contains("runner")));
+
+        // No facets selected -> validation error inside dialog
+        let dlg = st.launch_dialog.as_mut().unwrap();
+        for v in dlg.enabled_facets.values_mut() {
+            *v = false;
+        }
+        dlg.selected_runners.insert("claude".into(), true);
+        st.confirm_launch_review();
+        assert!(!st.review_running());
+        assert!(st
+            .launch_dialog
+            .as_ref()
+            .and_then(|d| d.error.as_deref())
+            .is_some_and(|e| e.contains("facet")));
+    }
+
+    #[test]
+    fn publish_dialog_requires_confirm_retains_error_and_checks_req_id() {
+        let runtime = rt();
+        let mut st = GuiState::new_detached(runtime.handle().clone());
+        let url = "https://github.com/HerrLapsus/pruenzli/pull/10";
+        assert!(st.add_pr_url(url));
+        let eid = st.prs[0].entry_id;
+        st.prs[0].review = Some(demo_review(url, "rev-1"));
+        st.sync_selection();
 
         let f = st.selected_finding().unwrap().clone();
         st.open_publish_dialog(&f);
         assert!(st.publish_dialog.as_ref().is_some_and(|d| !d.confirmed));
-        // Must not start publishing until confirmed == true
         st.confirm_and_publish();
         assert!(st.publish_dialog.as_ref().is_some_and(|d| !d.publishing));
-    }
 
-    #[test]
-    fn publish_dialog_retains_state_on_error_and_ignores_stale_req_id() {
-        let runtime = rt();
-        let mut st = GuiState::new_detached("/repo-a".into(), runtime.handle().clone());
-        st.repo_epoch = 3;
-        st.reviews.push(demo_review("/repo-a", "rev-1"));
-        st.sync_selection();
-
-        let f = st.selected_finding().unwrap().clone();
-        st.open_publish_dialog(&f);
         let req1 = st.publish_dialog.as_ref().unwrap().req_id;
-
-        // Reopen (e.g., user canceled and opened another dialog)
         st.open_publish_dialog(&f);
         let req2 = st.publish_dialog.as_ref().unwrap().req_id;
         assert_ne!(req1, req2);
-        st.publish_dialog.as_mut().unwrap().pr_ref = "42".into();
         st.publish_dialog.as_mut().unwrap().publishing = true;
 
-        // Stale req1 completion must NOT close req2 dialog
+        // Stale req1 completion ignored
         let _ = st.tx.send(GuiMsg::PublishDone {
-            epoch: 3,
+            entry_id: eid,
             req_id: req1,
             result: Ok("https://github.com/o/r/pull/10#c1".into()),
         });
         st.drain_messages();
         assert!(st.publish_dialog.is_some());
 
-        // Matching req2 error keeps dialog open with pr_ref and error message intact
+        // Error retains dialog & pr_ref
         let _ = st.tx.send(GuiMsg::PublishDone {
-            epoch: 3,
+            entry_id: eid,
             req_id: req2,
             result: Err("gh auth expired".into()),
         });
         st.drain_messages();
         let dlg = st.publish_dialog.as_ref().unwrap();
         assert!(!dlg.publishing);
-        assert_eq!(dlg.pr_ref, "42");
+        assert_eq!(dlg.pr_ref, url);
         assert_eq!(dlg.error.as_deref(), Some("gh auth expired"));
 
-        // Matching req2 success closes dialog
+        // Success closes dialog
         let _ = st.tx.send(GuiMsg::PublishDone {
-            epoch: 3,
+            entry_id: eid,
             req_id: req2,
-            result: Ok("https://github.com/o/r/pull/42#c2".into()),
+            result: Ok("https://github.com/o/r/pull/10#c2".into()),
         });
         st.drain_messages();
         assert!(st.publish_dialog.is_none());
     }
 
     #[test]
-    fn repo_loading_gates_mutations_and_clears_on_error() {
+    fn visible_findings_filters_and_shutdown_closes_store() {
         let runtime = rt();
-        let mut st = GuiState::new_detached("/repo-a".into(), runtime.handle().clone());
-        st.repo_epoch = 1;
-        st.repo_loading = true;
-        st.reviews.push(demo_review("/repo-a", "rev-1"));
-        st.sync_selection();
-
-        st.trigger_review();
-        assert!(!st.review_running);
-        assert!(st.launcher.error.is_some());
-
-        st.set_finding_status("f-demo-1", FindingStatus::Accepted);
-        assert_eq!(st.reviews[0].findings[0].status, FindingStatus::Open);
-
-        let _ = st.tx.send(GuiMsg::RepoLoadError {
-            epoch: 1,
-            error: "missing dir".into(),
-        });
-        st.drain_messages();
-        assert!(!st.repo_loading);
-    }
-
-    #[test]
-    fn launcher_validates_facets_and_skips_unchecked_facet_routes() {
-        let runtime = rt();
-        let mut st = GuiState::new_detached("/repo-a".into(), runtime.handle().clone());
-        for f in Facet::ALL {
-            st.launcher.enabled_facets.insert(f, false);
-        }
-        st.trigger_review();
-        assert!(!st.review_running);
-        assert!(st
-            .launcher
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("Select at least one")));
-
-        // Enable only Security, put an invalid route on unchecked Performance — must not fail on Performance
-        st.launcher.enabled_facets.insert(Facet::Security, true);
-        st.launcher
-            .facet_route_inputs
-            .insert(Facet::Performance, "+++".into());
-        // Put invalid route on checked Security — must fail and record error in launcher.error
-        st.launcher
-            .facet_route_inputs
-            .insert(Facet::Security, "+++".into());
-        st.trigger_review();
-        assert!(!st.review_running);
-        assert!(st
-            .launcher
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("Invalid route for 'security'")));
-    }
-
-    #[test]
-    fn visible_findings_filters_and_status_save_seq_guard() {
-        let runtime = rt();
-        let mut st = GuiState::new_detached("/repo-a".into(), runtime.handle().clone());
-        st.repo_epoch = 4;
-        let mut rev = demo_review("/repo-a", "rev-1");
+        let mut st = GuiState::new_detached(runtime.handle().clone());
+        let url = "https://github.com/HerrLapsus/pruenzli/pull/10";
+        assert!(st.add_pr_url(url));
+        let mut rev = demo_review(url, "rev-1");
         let mut second = rev.findings[0].clone();
         second.id = "f-demo-2".into();
         second.facet = Facet::Performance;
         second.agreement_count = 1;
         second.status = FindingStatus::Dismissed;
         rev.findings.push(second);
-        st.reviews.push(rev);
+        st.prs[0].review = Some(rev);
         st.sync_selection();
 
         assert_eq!(st.visible_findings().len(), 1);
@@ -1487,34 +1423,6 @@ mod tests {
         st.facet_filter = Some(Facet::Performance);
         assert_eq!(st.visible_findings().len(), 1);
         assert_eq!(st.visible_findings()[0].id, "f-demo-2");
-
-        // Stale StatusSaved seq must not overwrite newer optimistic status
-        st.status_save_seq = 5;
-        let mut stale = demo_review("/repo-a", "rev-1");
-        stale.findings[0].status = FindingStatus::Fixed;
-        let _ = st.tx.send(GuiMsg::StatusSaved {
-            epoch: 4,
-            seq: 4,
-            result: Ok(Some(stale)),
-        });
-        st.drain_messages();
-        assert_eq!(st.reviews[0].findings[0].status, FindingStatus::Open);
-    }
-
-    #[test]
-    fn folder_picker_resets_open_flag_on_cancel_and_shutdown_closes_store() {
-        let runtime = rt();
-        let mut st = GuiState::new_detached("/repo-a".into(), runtime.handle().clone());
-        st.repo_epoch = 2;
-        st.folder_picker_open = true;
-
-        let _ = st.tx.send(GuiMsg::FolderPicked {
-            epoch: 2,
-            path: None,
-        });
-        st.drain_messages();
-        assert!(!st.folder_picker_open);
-        assert_eq!(st.repo_epoch, 2);
 
         st.shutdown_store();
         assert!(st.store_tx.is_none());
